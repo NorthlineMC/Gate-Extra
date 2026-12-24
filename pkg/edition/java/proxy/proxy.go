@@ -85,7 +85,8 @@ type Proxy struct {
 
 	proxyProtocol atomic.Pointer[proxyProtocol] // PROXY protocol wrapper for accepted connections
 
-	lite                   *lite.Lite // lite mode functionality
+	lite                   *lite.Lite       // lite mode functionality
+	listenerManager        *ListenerManager // Gate Extra multi-listener manager
 	via                    *viaManagedRunner
 	connectionObservations connectiontelemetry.Observer
 }
@@ -165,6 +166,7 @@ func New(options Options) (p *Proxy, err error) {
 		via:              newViaManagedRunner(options.Config),
 	}
 	p.currentCfg.Store(&runtimeConfigSnapshot{cfg: options.Config})
+	p.listenerManager = NewListenerManager(p)
 
 	// Connection & login rate limiters
 	p.initQuota(&options.Config.Quota)
@@ -264,6 +266,11 @@ func (p *Proxy) Start(ctx context.Context) error {
 	defer func() {
 		p.Shutdown(p.config().ShutdownReason.T()) // disconnects players
 	}()
+
+	if err := p.listenerManager.Start(ctx, p.config().Bind); err != nil {
+		return fmt.Errorf("error starting extra listeners: %w", err)
+	}
+	defer p.listenerManager.Stop()
 
 	eg, ctx := errgroup.WithContext(ctx)
 	listen := func(addr string) context.CancelFunc {
@@ -531,6 +538,27 @@ func (p *Proxy) configSnapshot() (*config.Config, uint64) {
 // Lite returns the proxy's lite mode functionality.
 func (p *Proxy) Lite() *lite.Lite {
 	return p.lite
+}
+
+// ListenerManager returns the Gate Extra multi-listener manager.
+func (p *Proxy) ListenerManager() *ListenerManager {
+	return p.listenerManager
+}
+
+// SetInitialExtraListeners sets the initial extra listeners before Start.
+func (p *Proxy) SetInitialExtraListeners(listeners []config.ListenerConfig) {
+	if p.listenerManager != nil {
+		p.listenerManager.SetInitial(listeners)
+	}
+}
+
+// ApplyExtraListeners incrementally reconciles extra listeners without restarting
+// unaffected listening sockets.
+func (p *Proxy) ApplyExtraListeners(listeners []config.ListenerConfig) (config.ListenerReloadDiff, error) {
+	if p.listenerManager == nil {
+		return config.ListenerReloadDiff{}, errors.New("listener manager unavailable")
+	}
+	return p.listenerManager.Reconcile(listeners)
 }
 
 // SetBackendHandshakeAddresser sets a low-level hook applied to backend handshakes.
@@ -810,6 +838,10 @@ func (p *Proxy) HandleLoopbackConn(ctx context.Context, raw net.Conn) {
 }
 
 func (p *Proxy) handleConn(ctx context.Context, raw net.Conn) {
+	p.handleConnWithListener(ctx, raw, nil)
+}
+
+func (p *Proxy) handleConnWithListener(ctx context.Context, raw net.Conn, extraListener *managedListener) {
 	ctx, observation := connectiontelemetry.Start(ctx, p.connectionObservations)
 	// Attach before any RemoteAddr call. For PROXY protocol connections that
 	// first address lookup consumes the v1/v2 header, so this is the only point
@@ -867,6 +899,7 @@ func (p *Proxy) handleConn(ctx context.Context, raw net.Conn) {
 		eventMgr:       p.event,
 		authenticator:  p.authenticator,
 		loginsQuota:    p.loginsQuota,
+		extraListener:  extraListener,
 	}))
 	readLoop()
 	observation.Observe(ctx, connectiontelemetry.Closed, connectiontelemetry.ConnectionClosed)

@@ -14,7 +14,7 @@ var DefaultConfig = Config{
 	Config: jconfig.DefaultConfig,
 	HealthService: HealthService{
 		Enabled: false,
-		Bind:    "0.0.0.0:9090",
+		Bind:    "127.0.0.1:9091",
 	},
 	Connect: connect.DefaultConfig,
 	API: API{
@@ -23,10 +23,18 @@ var DefaultConfig = Config{
 	},
 }
 
+// ExtraConfig aliases the Java edition extra multi-listener configuration.
+type ExtraConfig = jconfig.ExtraConfig
+
+// ListenerConfig aliases a single multi-listener proxy forwarding line.
+type ListenerConfig = jconfig.ListenerConfig
+
 // Config is the root configuration of Gate.
 type Config struct {
 	// Config is the Java edition configuration (with embedded Bedrock config).
 	Config jconfig.Config `json:"config,omitempty" yaml:"config,omitempty"`
+	// Extra holds Gate Extra multi-listener proxy forwarding configuration.
+	Extra ExtraConfig `json:"extra,omitempty" yaml:"extra,omitempty"`
 	// See HealthService struct.
 	HealthService HealthService `json:"healthService,omitempty" yaml:"healthService,omitempty"`
 	// See Connect struct.
@@ -89,6 +97,26 @@ func (c *Config) Validate() (warns []error, errs []error) {
 		warns2, errs2 := c.API.Config.Validate()
 		warns = append(warns, prefix("api", warns2)...)
 		errs = append(errs, prefix("api", errs2)...)
+		if jconfig.BindsOverlap(c.API.Config.Bind, c.Config.Bind) {
+			e("api: bind %q conflicts with java config.bind %q", c.API.Config.Bind, c.Config.Bind)
+		}
+		if c.HealthService.Enabled && jconfig.BindsOverlap(c.API.Config.Bind, c.HealthService.Bind) {
+			e("api: bind %q conflicts with healthService.bind %q", c.API.Config.Bind, c.HealthService.Bind)
+		}
+	}
+
+	if c.HealthService.Enabled && jconfig.BindsOverlap(c.HealthService.Bind, c.Config.Bind) {
+		e("healthService: bind %q conflicts with java config.bind %q", c.HealthService.Bind, c.Config.Bind)
+	}
+
+	if len(c.Extra.Listeners) > 0 {
+		warns2, errs2 := c.Extra.Validate(
+			c.Config.Bind,
+			c.API.Config.Bind, c.API.Enabled,
+			c.HealthService.Bind, c.HealthService.Enabled,
+		)
+		warns = append(warns, prefix("extra", warns2)...)
+		errs = append(errs, prefix("extra", errs2)...)
 	}
 	return
 }

@@ -101,6 +101,7 @@ func New(options Options) (gate *Gate, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("error creating new %s proxy: %w", edition.Java, err)
 	}
+	gate.javaProxy.SetInitialExtraListeners(c.Extra.Listeners)
 	if err = gate.proc.Add(process.RunnableFunc(func(ctx context.Context) error {
 		ctx = logr.NewContext(ctx, logr.FromContextOrDiscard(ctx).WithName("java"))
 		return gate.javaProxy.Start(ctx)
@@ -162,7 +163,9 @@ type LiveConfigResult struct {
 	Unchanged        bool
 	CacheInvalidated bool
 	Code             string
+	Detail           string
 	Version          string
+	ListenerDiff     *jconfig.ListenerReloadDiff
 }
 
 // ApplyLiveConfig validates and atomically publishes the narrow set of source-proven
@@ -227,26 +230,59 @@ func (g *Gate) applyLiveConfigLocked(candidate *config.Config) LiveConfigResult 
 	if _, errs := candidate.Validate(); len(errs) != 0 {
 		return LiveConfigResult{Code: "invalid"}
 	}
-	if !onlyLiveLiteRoutesChanged(current, candidate) {
+	liteChanged, extraChanged, ok := onlyLiveSafeFieldsChanged(current, candidate)
+	if !ok {
 		return LiveConfigResult{Code: "unsupported"}
 	}
-	routes, err := cloneLiveLiteRoutes(candidate.Config.Lite.Routes)
-	if err != nil {
-		return LiveConfigResult{Code: "prepare_failed"}
-	}
+
 	published := *current
 	published.Config = current.Config
 	published.Config.Lite = current.Config.Lite
-	published.Config.Lite.Routes = routes
-	if err := g.javaProxy.ApplyLiveConfig(&published.Config); err != nil {
-		return LiveConfigResult{Code: "prepare_failed"}
+	published.Extra = current.Extra
+
+	var (
+		clonedRoutes    []jconfiglite.Route
+		clonedListeners []jconfig.ListenerConfig
+		err             error
+	)
+	if liteChanged {
+		clonedRoutes, err = cloneLiveLiteRoutes(candidate.Config.Lite.Routes)
+		if err != nil {
+			return LiveConfigResult{Code: "prepare_failed"}
+		}
+		published.Config.Lite.Routes = clonedRoutes
+	}
+	if extraChanged {
+		clonedListeners, err = jconfig.CloneListeners(candidate.Extra.Listeners)
+		if err != nil {
+			return LiveConfigResult{Code: "prepare_failed"}
+		}
+		published.Extra.Listeners = clonedListeners
+	}
+
+	var listenerDiff *jconfig.ListenerReloadDiff
+	if extraChanged {
+		diff, err := g.javaProxy.ApplyExtraListeners(clonedListeners)
+		if err != nil {
+			return LiveConfigResult{Code: "bind_failed", Detail: err.Error()}
+		}
+		listenerDiff = &diff
+	}
+	if liteChanged {
+		if err := g.javaProxy.ApplyLiveConfig(&published.Config); err != nil {
+			if extraChanged {
+				// Roll back extra listeners to previous snapshot if Lite apply failed.
+				_, _ = g.javaProxy.ApplyExtraListeners(current.Extra.Listeners)
+			}
+			return LiveConfigResult{Code: "prepare_failed"}
+		}
 	}
 	g.currentConfig.Store(&published)
 	version, err := configVersion(&published)
 	if err != nil {
-		return LiveConfigResult{Applied: true, CacheInvalidated: true, Code: "applied"}
+		return LiveConfigResult{Applied: true, CacheInvalidated: true, Code: "applied", ListenerDiff: listenerDiff}
 	}
-	return LiveConfigResult{Applied: true, CacheInvalidated: true, Code: "applied", Version: version}
+	return LiveConfigResult{Applied: true, CacheInvalidated: true, Code: "applied", Version: version, ListenerDiff: listenerDiff}
 }
 
 func configVersion(cfg *config.Config) (string, error) {
@@ -269,19 +305,64 @@ func cloneLiveLiteRoutes(routes []jconfiglite.Route) ([]jconfiglite.Route, error
 	return cloned, nil
 }
 
-func onlyLiveLiteRoutesChanged(current, candidate *config.Config) bool {
-	if current == nil || candidate == nil || !current.Config.Lite.Enabled || !candidate.Config.Lite.Enabled {
-		return false
+func onlyLiveSafeFieldsChanged(current, candidate *config.Config) (liteChanged bool, extraChanged bool, ok bool) {
+	if current == nil || candidate == nil {
+		return false, false, false
 	}
-	currentWithoutRoutes := *current
-	candidateWithoutRoutes := *candidate
+
+	// Compare Extra.Listeners independently (treat nil and empty slice as equal).
+	if len(current.Extra.Listeners) > 0 || len(candidate.Extra.Listeners) > 0 {
+		curExtraJSON, err1 := json.Marshal(current.Extra.Listeners)
+		candExtraJSON, err2 := json.Marshal(candidate.Extra.Listeners)
+		if err1 != nil || err2 != nil {
+			return false, false, false
+		}
+		extraChanged = !bytes.Equal(curExtraJSON, candExtraJSON)
+	}
+
+	// Compare Config.Lite.Routes independently (live-safe only when Lite stays enabled;
+	// treat nil and empty slice as equal so omitempty round-trips in Classic mode succeed).
+	if len(current.Config.Lite.Routes) > 0 || len(candidate.Config.Lite.Routes) > 0 {
+		curLiteJSON, err1 := json.Marshal(current.Config.Lite.Routes)
+		candLiteJSON, err2 := json.Marshal(candidate.Config.Lite.Routes)
+		if err1 != nil || err2 != nil {
+			return false, false, false
+		}
+		liteChanged = !bytes.Equal(curLiteJSON, candLiteJSON)
+	}
+	if liteChanged && (!current.Config.Lite.Enabled || !candidate.Config.Lite.Enabled) {
+		return false, false, false
+	}
+
+	currentStripped := *current
+	candidateStripped := *candidate
+	currentStripped.Extra.Listeners = nil
+	candidateStripped.Extra.Listeners = nil
 	currentJava := current.Config
 	candidateJava := candidate.Config
-	currentJava.Lite.Routes = nil
-	candidateJava.Lite.Routes = nil
-	currentWithoutRoutes.Config = currentJava
-	candidateWithoutRoutes.Config = candidateJava
-	return configsEqual(&currentWithoutRoutes, &candidateWithoutRoutes)
+	if (current.Config.Lite.Enabled && candidate.Config.Lite.Enabled) ||
+		(len(currentJava.Lite.Routes) == 0 && len(candidateJava.Lite.Routes) == 0) {
+		currentJava.Lite.Routes = nil
+		candidateJava.Lite.Routes = nil
+	}
+	if len(currentJava.Servers) == 0 && len(candidateJava.Servers) == 0 {
+		currentJava.Servers = nil
+		candidateJava.Servers = nil
+	}
+	if len(currentJava.Try) == 0 && len(candidateJava.Try) == 0 {
+		currentJava.Try = nil
+		candidateJava.Try = nil
+	}
+	if len(currentJava.ForcedHosts) == 0 && len(candidateJava.ForcedHosts) == 0 {
+		currentJava.ForcedHosts = nil
+		candidateJava.ForcedHosts = nil
+	}
+	currentStripped.Config = currentJava
+	candidateStripped.Config = candidateJava
+	if !configsEqual(&currentStripped, &candidateStripped) {
+		return false, false, false
+	}
+	return liteChanged, extraChanged, true
 }
 
 func configsEqual(a, b *config.Config) bool {

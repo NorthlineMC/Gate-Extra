@@ -2,13 +2,16 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"connectrpc.com/connect"
 	"go.minekube.com/common/minecraft/component"
 	"go.minekube.com/common/minecraft/key"
 
+	jconfig "go.minekube.com/gate/pkg/edition/java/config"
 	"go.minekube.com/gate/pkg/edition/java/cookie"
 	"go.minekube.com/gate/pkg/edition/java/proxy"
 	pb "go.minekube.com/gate/pkg/internal/api/gen/minekube/gate/v1"
@@ -279,6 +282,33 @@ func (s *Service) ValidateConfig(ctx context.Context, c *connect.Request[pb.Vali
 		return nil, err
 	}
 	return connect.NewResponse(&pb.ValidateConfigResponse{Warnings: warns}), nil
+}
+
+// ExtraListenersHandler is an optional extension implemented by Gate Extra's ConfigHandler.
+type ExtraListenersHandler interface {
+	GetListenersSnapshot() jconfig.ExtraListenersSnapshot
+}
+
+// ServeExtraListenersHTTP handles GET /extra/v1/listeners to report live multi-listener runtime state.
+func (s *Service) ServeExtraListenersHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var snap jconfig.ExtraListenersSnapshot
+	if h, ok := s.configHandler.(ExtraListenersHandler); ok {
+		snap = h.GetListenersSnapshot()
+	} else if s.p != nil && s.p.ListenerManager() != nil {
+		snap = s.p.ListenerManager().Snapshot()
+	} else {
+		snap = jconfig.ExtraListenersSnapshot{
+			Engine:             "gate_extra",
+			HotReloadSupported: true,
+			Listeners:          []jconfig.ListenerRuntimeStatus{},
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(snap)
 }
 
 func (s *Service) ApplyConfig(ctx context.Context, c *connect.Request[pb.ApplyConfigRequest]) (*connect.Response[pb.ApplyConfigResponse], error) {

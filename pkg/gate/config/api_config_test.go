@@ -115,11 +115,13 @@ api:
 }
 
 func TestAPIConfigDefaultSecurity(t *testing.T) {
-	// Test that default config uses localhost (not 0.0.0.0) for security
+	// Test that default config uses loopback-only 127.0.0.1:9090 (not 0.0.0.0) for security
+	// and healthService defaults to 127.0.0.1:9091 without colliding with port 9090.
 	cfg := DefaultConfig
 
 	assert.False(t, cfg.API.Enabled, "API should be disabled by default")
-	assert.Equal(t, "localhost:8080", cfg.API.Config.Bind, "Default API bind should use localhost for security")
+	assert.Equal(t, "127.0.0.1:9090", cfg.API.Config.Bind, "Default API bind should use loopback 127.0.0.1:9090 for security")
+	assert.Equal(t, "127.0.0.1:9091", cfg.HealthService.Bind, "Default HealthService bind should avoid colliding with API port 9090")
 
 	// Test that API config itself is valid (even though full config may have other warnings)
 	apiWarns, apiErrs := cfg.API.Config.Validate()

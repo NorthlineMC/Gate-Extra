@@ -35,6 +35,7 @@ type sessionHandlerDeps struct {
 	configProvider configProvider
 	authenticator  auth.Authenticator
 	loginsQuota    *addrquota.Quota
+	extraListener  *managedListener
 }
 
 func (d *sessionHandlerDeps) config() *config.Config {
@@ -123,9 +124,46 @@ func (h *handshakeSessionHandler) handleHandshake(handshake *packet.Handshake, p
 
 	cfg, routeGeneration := h.proxy.configSnapshot()
 
-	// Lite mode ping resolver
+	// Gate Extra multi-listener / shared primary multi-domain dispatch.
 	var resolvePingResponse pingResolveFunc
-	if cfg.Lite.Enabled {
+	if h.extraListener != nil {
+		table := h.extraListener.table.Load()
+		if table == nil || len(table.routes) == 0 {
+			_ = h.conn.Close()
+			return
+		}
+		h.conn.SetState(nextState)
+		dialTimeout := time.Duration(cfg.ConnectionTimeout)
+		if nextState == state.Login {
+			lite.Forward(dialTimeout, table.routes, h.log, h.conn, handshake, pc, h.proxy.Lite().StrategyManager())
+			return
+		}
+		routes := table.routes
+		gen := table.generation
+		resolvePingResponse = func(log logr.Logger, statusRequestCtx *proto.PacketContext) (logr.Logger, *packet.StatusResponse, error) {
+			return lite.ResolveStatusResponseWithGeneration(dialTimeout, gen, routes, log, h.conn, handshake, pc, statusRequestCtx, h.proxy.Lite().StrategyManager())
+		}
+	} else if lm := h.proxy.ListenerManager(); lm != nil {
+		if table := lm.PrimaryTable(); table != nil && len(table.routes) > 0 {
+			clearedHost := lite.ClearVirtualHost(handshake.ServerAddress)
+			if _, matched, _ := lite.FindRouteWithGroups(clearedHost, table.routes...); matched != nil {
+				h.conn.SetState(nextState)
+				dialTimeout := time.Duration(cfg.ConnectionTimeout)
+				if nextState == state.Login {
+					lite.Forward(dialTimeout, table.routes, h.log, h.conn, handshake, pc, h.proxy.Lite().StrategyManager())
+					return
+				}
+				routes := table.routes
+				gen := table.generation
+				resolvePingResponse = func(log logr.Logger, statusRequestCtx *proto.PacketContext) (logr.Logger, *packet.StatusResponse, error) {
+					return lite.ResolveStatusResponseWithGeneration(dialTimeout, gen, routes, log, h.conn, handshake, pc, statusRequestCtx, h.proxy.Lite().StrategyManager())
+				}
+			}
+		}
+	}
+
+	// Lite mode ping resolver (when not already handled by an extra listener route).
+	if resolvePingResponse == nil && cfg.Lite.Enabled {
 		h.conn.SetState(nextState)
 		dialTimeout := time.Duration(cfg.ConnectionTimeout)
 		if nextState == state.Login {

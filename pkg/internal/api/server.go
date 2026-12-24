@@ -38,6 +38,11 @@ func (s *Server) Start(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.Handle(gatev1connect.NewGateServiceHandler(s.h, connect.WithInterceptors(otelInterceptor)))
+	if extraHTTP, ok := s.h.(interface {
+		ServeExtraListenersHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/listeners", extraHTTP.ServeExtraListenersHTTP)
+	}
 
 	hs := newHTTPServer(s.cfg.Bind, mux, ctx)
 

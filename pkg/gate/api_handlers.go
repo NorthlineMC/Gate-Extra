@@ -13,8 +13,9 @@ import (
 	"github.com/go-logr/logr"
 	"gopkg.in/yaml.v3"
 
+	"go.minekube.com/gate/pkg/edition/java/config"
 	"go.minekube.com/gate/pkg/edition/java/proxy"
-	"go.minekube.com/gate/pkg/gate/config"
+	gateconfig "go.minekube.com/gate/pkg/gate/config"
 	pb "go.minekube.com/gate/pkg/internal/api/gen/minekube/gate/v1"
 	"go.minekube.com/gate/pkg/version"
 )
@@ -102,7 +103,7 @@ func (h *ConfigHandlerImpl) ApplyConfig(ctx context.Context, req *pb.ApplyConfig
 		return nil, connect.NewError(connect.CodeInternal, errors.New("effective config is unavailable"))
 	}
 
-	var candidate *config.Config
+	var candidate *gateconfig.Config
 	switch input := req.GetInput().(type) {
 	case *pb.ApplyConfigRequest_Config:
 		candidate, err = decodeAPIConfig(input.Config)
@@ -126,7 +127,10 @@ func (h *ConfigHandlerImpl) ApplyConfig(ctx context.Context, req *pb.ApplyConfig
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("configuration version does not match"))
 	case "unsupported":
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("configuration contains restart-required changes; only Java Lite routes can be reloaded"))
+			errors.New("configuration contains restart-required changes; only Java Lite routes and extra listeners can be reloaded"))
+	case "bind_failed":
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("failed to bind extra listener: %s", result.Detail))
 	case "invalid":
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("configuration is invalid"))
 	default:
@@ -145,15 +149,28 @@ func (h *ConfigHandlerImpl) ApplyConfig(ctx context.Context, req *pb.ApplyConfig
 	return &pb.ApplyConfigResponse{Warnings: warnings, Version: result.Version}, nil
 }
 
-func decodeAPIConfig(payload string) (*config.Config, error) {
-	var candidate config.Config
+// GetListenersSnapshot returns the live runtime snapshot of Gate Extra multi-listeners.
+func (h *ConfigHandlerImpl) GetListenersSnapshot() config.ExtraListenersSnapshot {
+	if p := h.gate.Java(); p != nil && p.ListenerManager() != nil {
+		return p.ListenerManager().Snapshot()
+	}
+	return config.ExtraListenersSnapshot{
+		Engine:             "gate_extra",
+		Version:            version.String(),
+		HotReloadSupported: true,
+		Listeners:          []config.ListenerRuntimeStatus{},
+	}
+}
+
+func decodeAPIConfig(payload string) (*gateconfig.Config, error) {
+	var candidate gateconfig.Config
 	if err := decodeConfigStrict([]byte(payload), ".yaml", &candidate); err != nil {
 		return nil, fmt.Errorf("invalid YAML/JSON: %w", err)
 	}
 	return &candidate, nil
 }
 
-func validateAPIConfig(candidate *config.Config) ([]string, error) {
+func validateAPIConfig(candidate *gateconfig.Config) ([]string, error) {
 	warns, errs := candidate.Validate()
 	if len(errs) > 0 {
 		errStrs := make([]string, len(errs))
@@ -170,7 +187,7 @@ func validateAPIConfig(candidate *config.Config) ([]string, error) {
 	return warnings, nil
 }
 
-func (h *ConfigHandlerImpl) persistConfig(cfg *config.Config) error {
+func (h *ConfigHandlerImpl) persistConfig(cfg *gateconfig.Config) error {
 	if h.configFilePath == "" {
 		return errors.New("config file path not available - cannot persist config")
 	}
