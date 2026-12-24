@@ -1,0 +1,22 @@
+[Unit]
+Description=Gate Extra Minecraft Reverse Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gate
+Group=gate
+WorkingDirectory=/opt/gate-extra
+ExecStart=/opt/gate-extra/gate-extra -c /opt/gate-extra/config.yml
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/gate-extra
+
+[Install]
+WantedBy=multi-user.target
