@@ -311,6 +311,31 @@ func (s *Service) ServeExtraListenersHTTP(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(snap)
 }
 
+// ServeExtraDiagnosticsHTTP handles POST /extra/v1/diagnostics to run real segmented
+// DNS, SRV, TCP, Minecraft SLP, and (on Linux) kernel TCP_INFO network diagnostics.
+func (s *Service) ServeExtraDiagnosticsHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var req proxy.DiagnosticRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid diagnostic request JSON", http.StatusBadRequest)
+		return
+	}
+	if req.Target == "" {
+		http.Error(w, "target is required", http.StatusBadRequest)
+		return
+	}
+	report := s.p.ListenerManager().RunNetworkDiagnostics(r.Context(), req)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(report)
+}
+
 func (s *Service) ApplyConfig(ctx context.Context, c *connect.Request[pb.ApplyConfigRequest]) (*connect.Response[pb.ApplyConfigResponse], error) {
 	if s.configHandler == nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("config handler not configured"))

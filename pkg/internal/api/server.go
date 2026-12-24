@@ -43,6 +43,11 @@ func (s *Server) Start(ctx context.Context) error {
 	}); ok {
 		mux.HandleFunc("/extra/v1/listeners", extraHTTP.ServeExtraListenersHTTP)
 	}
+	if diagHTTP, ok := s.h.(interface {
+		ServeExtraDiagnosticsHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/diagnostics", diagHTTP.ServeExtraDiagnosticsHTTP)
+	}
 
 	hs := newHTTPServer(s.cfg.Bind, mux, ctx)
 
