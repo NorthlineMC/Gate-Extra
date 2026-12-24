@@ -33,9 +33,10 @@ type ListenerConfig struct {
 	Backend           configutil.SingleOrMulti[string] `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Strategy          liteconfig.Strategy              `json:"strategy,omitempty" yaml:"strategy,omitempty"`
 	ProxyProtocol     bool                             `json:"proxyProtocol,omitempty" yaml:"proxyProtocol,omitempty"`
-	TCPShieldRealIP   bool                             `json:"tcpShieldRealIP,omitempty" yaml:"tcpShieldRealIP,omitempty"`
-	ModifyVirtualHost bool                             `json:"modifyVirtualHost,omitempty" yaml:"modifyVirtualHost,omitempty"`
-	CachePingTTL      configutil.Duration              `json:"cachePingTTL,omitempty" yaml:"cachePingTTL,omitempty"`
+	TCPShieldRealIP     bool                             `json:"tcpShieldRealIP,omitempty" yaml:"tcpShieldRealIP,omitempty"`
+	ModifyVirtualHost   bool                             `json:"modifyVirtualHost,omitempty" yaml:"modifyVirtualHost,omitempty"`
+	HypixelOptimization bool                             `json:"hypixelOptimization,omitempty" yaml:"hypixelOptimization,omitempty"`
+	CachePingTTL        configutil.Duration              `json:"cachePingTTL,omitempty" yaml:"cachePingTTL,omitempty"`
 	Fallback          *liteconfig.Status               `json:"fallback,omitempty" yaml:"fallback,omitempty"`
 }
 
@@ -51,11 +52,12 @@ type ListenerReloadDiff struct {
 
 // ListenerLineStatus describes a configured line active on a listener.
 type ListenerLineStatus struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Enabled bool     `json:"enabled"`
-	Hosts   []string `json:"hosts"`
-	Backend []string `json:"backend"`
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	Enabled             bool     `json:"enabled"`
+	Hosts               []string `json:"hosts"`
+	Backend             []string `json:"backend"`
+	HypixelOptimization bool     `json:"hypixelOptimization,omitempty"`
 }
 
 // ListenerRuntimeStatus describes one active runtime listener socket.
@@ -78,6 +80,8 @@ type ExtraListenersSnapshot struct {
 	PrimaryBind        string                  `json:"primaryBind"`
 	Listeners          []ListenerRuntimeStatus `json:"listeners"`
 	LastReload         ListenerReloadDiff      `json:"lastReload"`
+	TotalIngressBytes  int64                   `json:"totalIngressBytes"`
+	TotalEgressBytes   int64                   `json:"totalEgressBytes"`
 }
 
 // EffectiveHosts returns the normalized host patterns for this listener line.
@@ -101,15 +105,23 @@ func (l *ListenerConfig) EffectiveHosts() []string {
 
 // ToLiteRoute converts this ListenerConfig into a Lite Route.
 func (l *ListenerConfig) ToLiteRoute() liteconfig.Route {
+	proxyProtocol := l.ProxyProtocol
+	tcpShieldRealIP := l.TCPShieldRealIP
+	if l.HypixelOptimization {
+		// Hypixel rejects PROXY protocol and TCPShield headers.
+		proxyProtocol = false
+		tcpShieldRealIP = false
+	}
 	return liteconfig.Route{
-		Host:              l.EffectiveHosts(),
-		Backend:           l.Backend.Copy(),
-		CachePingTTL:      l.CachePingTTL,
-		Fallback:          l.Fallback,
-		ProxyProtocol:     l.ProxyProtocol,
-		TCPShieldRealIP:   l.TCPShieldRealIP,
-		ModifyVirtualHost: l.ModifyVirtualHost,
-		Strategy:          l.Strategy,
+		Host:                l.EffectiveHosts(),
+		Backend:             l.Backend.Copy(),
+		CachePingTTL:        l.CachePingTTL,
+		Fallback:            l.Fallback,
+		ProxyProtocol:       proxyProtocol,
+		TCPShieldRealIP:     tcpShieldRealIP,
+		ModifyVirtualHost:   l.ModifyVirtualHost || l.HypixelOptimization,
+		HypixelOptimization: l.HypixelOptimization,
+		Strategy:            l.Strategy,
 	}
 }
 

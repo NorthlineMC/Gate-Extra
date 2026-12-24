@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.minekube.com/gate/pkg/edition/java/config"
 	"go.minekube.com/gate/pkg/edition/java/lite"
@@ -208,7 +209,9 @@ func (lm *ListenerManager) Reconcile(desiredListeners []config.ListenerConfig) (
 	slices.Sort(unchanged)
 
 	// Phase 1: pre-bind every newly requested non-primary TCP socket before mutating state.
-	var lc net.ListenConfig
+	lc := net.ListenConfig{
+		KeepAlive: 30 * time.Second,
+	}
 	boundSockets := make(map[string]net.Listener, len(toAdd))
 	for _, addr := range toAdd {
 		if addr == lm.primaryAddr {
@@ -393,11 +396,12 @@ func (lm *ListenerManager) Snapshot() config.ExtraListenersSnapshot {
 			lines = make([]config.ListenerLineStatus, 0, len(table.lines))
 			for _, l := range table.lines {
 				lines = append(lines, config.ListenerLineStatus{
-					ID:      l.ID,
-					Name:    l.Name,
-					Enabled: l.Enabled,
-					Hosts:   l.EffectiveHosts(),
-					Backend: l.Backend.Copy(),
+					ID:                  l.ID,
+					Name:                l.Name,
+					Enabled:             l.Enabled,
+					Hosts:               l.EffectiveHosts(),
+					Backend:             l.Backend.Copy(),
+					HypixelOptimization: l.HypixelOptimization,
 				})
 			}
 		}
@@ -417,6 +421,7 @@ func (lm *ListenerManager) Snapshot() config.ExtraListenersSnapshot {
 		})
 	}
 
+	ingress, egress := lite.TrafficCounters()
 	return config.ExtraListenersSnapshot{
 		Engine:             "gate_extra",
 		Version:            version.String(),
@@ -424,6 +429,8 @@ func (lm *ListenerManager) Snapshot() config.ExtraListenersSnapshot {
 		PrimaryBind:        lm.primaryAddr,
 		Listeners:          statuses,
 		LastReload:         lm.lastReload,
+		TotalIngressBytes:  ingress,
+		TotalEgressBytes:   egress,
 	}
 }
 

@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -135,6 +138,47 @@ func emptyReadBuff(src netmc.MinecraftConn, dst net.Conn) error {
 	return nil
 }
 
+// Traffic counters across all Lite / Gate Extra forwarded streams.
+var (
+	totalIngressBytes atomic.Int64 // client -> backend bytes
+	totalEgressBytes  atomic.Int64 // backend -> client bytes
+)
+
+// TrafficCounters returns cumulative client->backend (ingress) and backend->client (egress) bytes.
+func TrafficCounters() (ingress, egress int64) {
+	return totalIngressBytes.Load(), totalEgressBytes.Load()
+}
+
+// Pooled 32 KiB buffers used by pipe() on non-Linux or non-direct-TCP transports
+// to avoid allocating 64 KiB per connection. On Linux with direct *net.TCPConn
+// pairs, io.Copy is called directly so Go's TCPConn.ReadFrom uses splice(2).
+// Buffer-pooling & Linux splice dispatch pattern inspired by ZBProxy (Apache-2.0,
+// https://github.com/layou233/ZBProxy).
+var pipeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+func isDirectTCPPair(to, from net.Conn) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, toTCP := to.(*net.TCPConn)
+	_, fromTCP := from.(*net.TCPConn)
+	return toTCP && fromTCP
+}
+
+func copyConnStream(to, from net.Conn) (int64, error) {
+	if isDirectTCPPair(to, from) {
+		return io.Copy(to, from)
+	}
+	bufPtr := pipeBufPool.Get().(*[]byte)
+	defer pipeBufPool.Put(bufPtr)
+	return io.CopyBuffer(to, from, *bufPtr)
+}
+
 func pipe(log logr.Logger, src, dst net.Conn) {
 	// disable deadlines
 	var zero time.Time
@@ -147,15 +191,18 @@ func pipe(log logr.Logger, src, dst net.Conn) {
 		bytes     int64
 	}
 	results := make(chan copyResult, 2)
-	copyOne := func(direction string, to, from net.Conn) {
-		n, err := io.Copy(to, from)
+	copyOne := func(direction string, to, from net.Conn, counter *atomic.Int64) {
+		n, err := copyConnStream(to, from)
+		if n > 0 && counter != nil {
+			counter.Add(n)
+		}
 		if log.Enabled() {
 			log.V(1).Info("done copying "+direction, "bytes", n, "error", err)
 		}
 		results <- copyResult{direction: direction, bytes: n, err: err}
 	}
-	go copyOne("client -> backend", dst, src)
-	go copyOne("backend -> client", src, dst)
+	go copyOne("client -> backend", dst, src, &totalIngressBytes)
+	go copyOne("backend -> client", src, dst, &totalEgressBytes)
 
 	first := <-results
 	// EOF is a TCP half-close, not an instruction to discard bytes travelling in
@@ -309,6 +356,40 @@ func findRoute(
 	return log, src, route, host, nextBackend, nil
 }
 
+// resolveBackendDialAddr resolves Minecraft _minecraft._tcp SRV records when
+// HypixelOptimization is enabled and backendAddr uses a domain name.
+// Falls back cleanly to backendAddr when target is an IP or no SRV record exists.
+// Inspired by ZBProxy (Apache-2.0, https://github.com/layou233/ZBProxy).
+func resolveBackendDialAddr(ctx context.Context, backendAddr string, resolveSRV bool) (dialAddr string, targetHost string, targetPort int) {
+	host, portStr, err := net.SplitHostPort(backendAddr)
+	if err != nil {
+		host = backendAddr
+		targetPort = 25565
+		dialAddr = net.JoinHostPort(host, "25565")
+	} else {
+		p, pErr := strconv.Atoi(portStr)
+		if pErr != nil || p < 1 || p > 65535 {
+			p = 25565
+		}
+		targetPort = p
+		dialAddr = backendAddr
+	}
+	targetHost = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if !resolveSRV || targetHost == "" || net.ParseIP(targetHost) != nil || strings.EqualFold(targetHost, "localhost") {
+		return dialAddr, targetHost, targetPort
+	}
+	srvCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, srvs, srvErr := net.DefaultResolver.LookupSRV(srvCtx, "minecraft", "tcp", targetHost)
+	if srvErr == nil && len(srvs) > 0 {
+		srvHost := strings.TrimSuffix(srvs[0].Target, ".")
+		if srvHost != "" && srvs[0].Port > 0 {
+			dialAddr = net.JoinHostPort(srvHost, strconv.Itoa(int(srvs[0].Port)))
+		}
+	}
+	return dialAddr, targetHost, targetPort
+}
+
 func dialRoute(
 	ctx context.Context,
 	dialTimeout time.Duration,
@@ -322,8 +403,11 @@ func dialRoute(
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
-	var dialer net.Dialer
-	dst, err = dialer.DialContext(dialCtx, "tcp", backendAddr)
+	dialAddr, targetHost, targetPort := resolveBackendDialAddr(dialCtx, backendAddr, route.HypixelOptimization)
+	dialer := net.Dialer{
+		KeepAlive: 30 * time.Second,
+	}
+	dst, err = dialer.DialContext(dialCtx, "tcp", dialAddr)
 	if err != nil {
 		v := 0
 		if dialCtx.Err() != nil {
@@ -346,25 +430,33 @@ func dialRoute(
 		}
 	}()
 
-	if route.ProxyProtocol {
+	if route.ProxyProtocol && !route.HypixelOptimization {
 		header := protoutil.ProxyHeader(srcAddr, dst.RemoteAddr())
 		if _, err = header.WriteTo(dst); err != nil {
 			return dst, fmt.Errorf("failed to write proxy protocol header to backend: %w", err)
 		}
 	}
 
-	if route.ModifyVirtualHost {
+	if route.ModifyVirtualHost || route.HypixelOptimization {
 		clearedHost := ClearVirtualHost(handshake.ServerAddress)
-		backendHost := netutil.HostStr(backendAddr)
+		backendHost := targetHost
+		if backendHost == "" {
+			backendHost = netutil.HostStr(backendAddr)
+		}
 		if !strings.EqualFold(clearedHost, backendHost) {
 			// Modify the handshake packet to use the backend host as virtual host.
-			// Replace only the host itself: 26.4+ query properties after it can
-			// repeat the host (e.g. "_o=<host>%3A25565") and must reach the backend as sent.
+			// Replace only the host itself: Forge/FML (\x00FML...) and 26.4+ query properties
+			// after it remain intact so modded & modern clients stay compatible.
 			handshake.ServerAddress = strings.Replace(handshake.ServerAddress, clearedHost, backendHost, 1)
 			forceUpdatePacketContext = true
 		}
+		if route.HypixelOptimization && targetPort > 0 && handshake.Port != targetPort {
+			// Hypixel validates handshake port as well as ServerAddress; rewrite to target port.
+			handshake.Port = targetPort
+			forceUpdatePacketContext = true
+		}
 	}
-	if route.GetTCPShieldRealIP() && IsTCPShieldRealIP(handshake.ServerAddress) {
+	if route.GetTCPShieldRealIP() && !route.HypixelOptimization && IsTCPShieldRealIP(handshake.ServerAddress) {
 		// Modify the handshake packet to use TCPShieldRealIP of the client.
 		handshake.ServerAddress = TCPShieldRealIP(handshake.ServerAddress, srcAddr)
 		forceUpdatePacketContext = true
@@ -373,7 +465,7 @@ func dialRoute(
 		update(handshakeCtx, handshake)
 	}
 
-	// Forward handshake packet as is.
+	// Forward handshake packet in a single vectorized writev syscall.
 	if err = writePacket(dst, handshakeCtx); err != nil {
 		return dst, fmt.Errorf("failed to write handshake packet to backend: %w", err)
 	}
@@ -382,15 +474,27 @@ func dialRoute(
 }
 
 func writePacket(dst net.Conn, pc *proto.PacketContext) error {
-	err := util.WriteVarInt(dst, len(pc.Payload))
-	if err != nil {
-		return fmt.Errorf("failed to write packet length: %w", err)
-	}
-	_, err = dst.Write(pc.Payload)
-	if err != nil {
-		return fmt.Errorf("failed to write packet payload: %w", err)
+	var lenBuf [5]byte
+	n := encodeVarInt(lenBuf[:], len(pc.Payload))
+	bufs := net.Buffers{lenBuf[:n], pc.Payload}
+	if _, err := bufs.WriteTo(dst); err != nil {
+		return fmt.Errorf("failed to write packet: %w", err)
 	}
 	return nil
+}
+
+func encodeVarInt(dst []byte, value int) int {
+	u := uint32(value)
+	i := 0
+	for {
+		if (u &^ 0x7F) == 0 {
+			dst[i] = byte(u)
+			return i + 1
+		}
+		dst[i] = byte((u & 0x7F) | 0x80)
+		u >>= 7
+		i++
+	}
 }
 
 func update(pc *proto.PacketContext, h *packet.Handshake) {

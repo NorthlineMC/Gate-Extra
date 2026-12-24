@@ -38,7 +38,12 @@ type (
 		RealIP            bool     `json:"realIP,omitempty" yaml:"realIP,omitempty"`
 		TCPShieldRealIP   bool     `json:"tcpShieldRealIP,omitempty" yaml:"tcpShieldRealIP,omitempty"`
 		ModifyVirtualHost bool     `json:"modifyVirtualHost,omitempty" yaml:"modifyVirtualHost,omitempty"`
-		Strategy          Strategy `json:"strategy,omitempty" yaml:"strategy,omitempty"`
+		// HypixelOptimization enables ZBProxy-inspired Hypixel compatibility:
+		// rewrites handshake ServerAddress & Port to the target (preserving FML/query suffixes),
+		// resolves _minecraft._tcp SRV records, and disables PROXY/TCPShield headers.
+		// Default false so standard Minecraft servers are unaffected.
+		HypixelOptimization bool     `json:"hypixelOptimization,omitempty" yaml:"hypixelOptimization,omitempty"`
+		Strategy            Strategy `json:"strategy,omitempty" yaml:"strategy,omitempty"`
 	}
 	Status struct {
 		MOTD    *configutil.Component `yaml:"motd,omitempty" json:"motd,omitempty"`
