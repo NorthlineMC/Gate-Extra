@@ -25,7 +25,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 # Stage the target-platform library so managed Bedrock also works in the
 # minimal distroless image.
 FROM debian:bookworm-slim AS runtime-deps
-RUN mkdir -p /runtime-libs \
+RUN mkdir -p /runtime-libs /var/cache/gate \
+    && chmod 0755 /var/cache/gate \
     && cp -L /usr/lib/*-linux-gnu/libz.so.1 /runtime-libs/libz.so.1
 
 # Move binary into final image (default Gate image - distroless)
@@ -39,8 +40,10 @@ RUN mkdir -p /runtime-libs \
 FROM gcr.io/distroless/base-debian12 AS gate
 COPY --from=build /workspace/gate /
 COPY --from=runtime-deps /runtime-libs/libz.so.1 /usr/lib/libz.so.1
+COPY --from=runtime-deps --chown=65532:65532 /var/cache/gate /var/cache/gate
 ENV XDG_CACHE_HOME=/var/cache/gate
 VOLUME ["/var/cache/gate"]
+USER 65532:65532
 ENTRYPOINT ["/gate"]
 
 # Move binary into final image (jre variant Gate image - temurin-25-jre)
@@ -48,7 +51,9 @@ ENTRYPOINT ["/gate"]
 # as above: the dynamically linked Gate binary needs the glibc loader.
 FROM eclipse-temurin:25.0.5.1_2-jre AS jre
 COPY --from=build /workspace/gate /usr/local/bin/gate
+RUN mkdir -p /var/cache/gate && chown 65532:65532 /var/cache/gate
 ENV PATH=/opt/java/openjdk/bin:$PATH
 ENV XDG_CACHE_HOME=/var/cache/gate
 VOLUME ["/var/cache/gate"]
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/gate"]

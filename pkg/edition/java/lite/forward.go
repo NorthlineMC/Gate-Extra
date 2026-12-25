@@ -256,6 +256,13 @@ func copyConnStream(to, from net.Conn) (int64, error) {
 	return io.CopyBuffer(to, from, *bufPtr)
 }
 
+// halfCloseDrainTimeout bounds how long pipeWithHandle waits for the second
+// direction to finish after propagating a TCP half-close (FIN). A well-behaved
+// peer finishes draining within milliseconds; a stuck or dropped peer that
+// ignores FIN will be closed after this grace period so neither goroutines nor
+// file descriptors leak.
+var halfCloseDrainTimeout = 10 * time.Second
+
 func pipe(log logr.Logger, src, dst net.Conn) {
 	pipeWithHandle(log, src, dst, nil)
 }
@@ -309,10 +316,10 @@ func pipeWithHandle(log logr.Logger, src, dst net.Conn, handle TrackedConnection
 	}
 	// EOF is a TCP half-close, not an instruction to discard bytes travelling in
 	// the other direction. Propagate it with CloseWrite when supported, then
-	// join both copy workers. An actual copy error makes the tunnel unusable, so
-	// close both ends immediately to unblock its peer.
+	// join both copy workers within a bounded grace window. An actual copy error
+	// makes the tunnel unusable, so close both ends immediately to unblock its peer.
+	var halfClosed bool
 	if first.err == nil {
-		var halfClosed bool
 		if first.direction == "client -> backend" {
 			halfClosed = closeWrite(dst)
 		} else {
@@ -328,7 +335,20 @@ func pipeWithHandle(log logr.Logger, src, dst net.Conn, handle TrackedConnection
 		_ = src.Close()
 		_ = dst.Close()
 	}
-	second := <-results
+	var second copyResult
+	if halfClosed && halfCloseDrainTimeout > 0 {
+		timer := time.NewTimer(halfCloseDrainTimeout)
+		select {
+		case second = <-results:
+			timer.Stop()
+		case <-timer.C:
+			_ = src.Close()
+			_ = dst.Close()
+			second = <-results
+		}
+	} else {
+		second = <-results
+	}
 	if second.err != nil {
 		_ = src.Close()
 		_ = dst.Close()

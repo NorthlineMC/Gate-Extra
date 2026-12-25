@@ -24,6 +24,7 @@ type TcpSegmentMetrics struct {
 	SendQueueBytes    *int64   `json:"sendQueueBytes"`
 	RecvQueueBytes    *int64   `json:"recvQueueBytes"`
 	SndCwnd           *int64   `json:"sndCwnd"`
+	SndMss            *int64   `json:"sndMss,omitempty"`
 }
 
 // InsightsOverviewResponse is served by GET /extra/v1/insights/overview.
@@ -194,10 +195,15 @@ type InsightsTracker struct {
 	longRing  *historyRing // 60s granularity, 1440 pts (24h)
 
 	// Optional callbacks supplied by ListenerManager
-	statusProvider func() (draining bool, maintenance bool, secBlocked int64, anomalies int64)
+	statusProviderMu sync.RWMutex
+	statusProvider   func() (draining bool, maintenance bool, secBlocked int64, anomalies int64)
 
+	runMu    sync.Mutex
+	started  bool
+	stopped  bool
 	stopOnce sync.Once
 	stopCh   chan struct{}
+	wg       sync.WaitGroup
 }
 
 // NewInsightsTracker creates a new InsightsTracker.
@@ -219,12 +225,31 @@ func NewInsightsTracker() *InsightsTracker {
 
 // SetStatusProvider registers a callback to enrich overview/history snapshots with HA & security counters.
 func (t *InsightsTracker) SetStatusProvider(fn func() (draining bool, maintenance bool, secBlocked int64, anomalies int64)) {
+	t.statusProviderMu.Lock()
 	t.statusProvider = fn
+	t.statusProviderMu.Unlock()
+}
+
+func (t *InsightsTracker) getStatusProvider() func() (draining bool, maintenance bool, secBlocked int64, anomalies int64) {
+	t.statusProviderMu.RLock()
+	fn := t.statusProvider
+	t.statusProviderMu.RUnlock()
+	return fn
 }
 
 // Start begins the 1-second background telemetry sampling loop.
 func (t *InsightsTracker) Start(ctx context.Context) {
+	t.runMu.Lock()
+	if t.started || t.stopped {
+		t.runMu.Unlock()
+		return
+	}
+	t.started = true
+	t.wg.Add(1)
+	t.runMu.Unlock()
+
 	go func() {
+		defer t.wg.Done()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -240,11 +265,16 @@ func (t *InsightsTracker) Start(ctx context.Context) {
 	}()
 }
 
-// Stop stops the background sampler.
+// Stop stops the background sampler and waits for it to exit cleanly.
 func (t *InsightsTracker) Stop() {
+	t.runMu.Lock()
+	t.stopped = true
+	t.runMu.Unlock()
+
 	t.stopOnce.Do(func() {
 		close(t.stopCh)
 	})
+	t.wg.Wait()
 }
 
 // TrackConnection registers a new active connection and returns a handle for updates & cleanup.
@@ -360,8 +390,8 @@ func (t *InsightsTracker) SampleNow() {
 	inBytes, outBytes := lite.TrafficCounters()
 
 	var secBlocked int64
-	if t.statusProvider != nil {
-		_, _, secBlocked, _ = t.statusProvider()
+	if fn := t.getStatusProvider(); fn != nil {
+		_, _, secBlocked, _ = fn()
 	}
 
 	t.rateMu.Lock()
@@ -505,8 +535,8 @@ func (t *InsightsTracker) Overview() InsightsOverviewResponse {
 
 	var draining, maintenance bool
 	var secBlocked, anomalies int64
-	if t.statusProvider != nil {
-		draining, maintenance, secBlocked, anomalies = t.statusProvider()
+	if fn := t.getStatusProvider(); fn != nil {
+		draining, maintenance, secBlocked, anomalies = fn()
 	}
 
 	return InsightsOverviewResponse{

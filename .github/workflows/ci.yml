@@ -170,6 +170,10 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Test Gate Extra packages with race detector (Linux)
+        if: matrix.platform == 'ubuntu-latest'
+        run: go test -race -count=1 ./pkg/edition/java/lite/... ./pkg/edition/java/proxy/... ./pkg/internal/api/...
+
       - name: Smoke test - Geyserlite Windows auto-download starts
         if: matrix.platform == 'windows-latest'
         run: go test ./pkg/edition/bedrock/geyser -tags=geyserlite_smoke -run TestLiteManagedRunnerWindowsAutoDownloadSmoke -count=1 -timeout 6m -v

@@ -5,14 +5,19 @@ package proxy
 import (
 	"math"
 	"net"
+	"syscall"
 
+	connectiontelemetry "go.minekube.com/gate/pkg/telemetry/connection"
 	"golang.org/x/sys/unix"
 )
 
-func unwrapTCPConn(conn net.Conn) *net.TCPConn {
-	for conn != nil {
+func unwrapSyscallConn(conn net.Conn) syscall.Conn {
+	for depth := 0; conn != nil && depth < 16; depth++ {
 		if tc, ok := conn.(*net.TCPConn); ok {
 			return tc
+		}
+		if sc, ok := conn.(syscall.Conn); ok {
+			return sc
 		}
 		if u, ok := conn.(interface{ Unwrap() net.Conn }); ok {
 			next := u.Unwrap()
@@ -30,17 +35,35 @@ func unwrapTCPConn(conn net.Conn) *net.TCPConn {
 			conn = next
 			continue
 		}
+		if r, ok := conn.(interface{ Raw() net.Conn }); ok {
+			next := r.Raw()
+			if next == conn {
+				break
+			}
+			conn = next
+			continue
+		}
+		if tw, ok := conn.(interface {
+			TelemetryWireConn() *connectiontelemetry.TrackedConn
+		}); ok {
+			next := tw.TelemetryWireConn()
+			if next == nil || net.Conn(next) == conn {
+				break
+			}
+			conn = next
+			continue
+		}
 		break
 	}
 	return nil
 }
 
 func inspectSegmentTCP(conn net.Conn) TcpSegmentMetrics {
-	tcpConn := unwrapTCPConn(conn)
-	if tcpConn == nil {
+	sc := unwrapSyscallConn(conn)
+	if sc == nil {
 		return TcpSegmentMetrics{KernelSupported: false}
 	}
-	rawConn, err := tcpConn.SyscallConn()
+	rawConn, err := sc.SyscallConn()
 	if err != nil {
 		return TcpSegmentMetrics{KernelSupported: false}
 	}
@@ -72,6 +95,7 @@ func inspectSegmentTCP(conn net.Conn) TcpSegmentMetrics {
 		retransRate = &rate
 	}
 	sndCwnd := int64(info.Snd_cwnd)
+	sndMss := int64(info.Snd_mss)
 
 	var sendQueue *int64
 	if outqErr == nil && outq >= 0 {
@@ -98,5 +122,6 @@ func inspectSegmentTCP(conn net.Conn) TcpSegmentMetrics {
 		SendQueueBytes:    sendQueue,
 		RecvQueueBytes:    recvQueue,
 		SndCwnd:           &sndCwnd,
+		SndMss:            &sndMss,
 	}
 }

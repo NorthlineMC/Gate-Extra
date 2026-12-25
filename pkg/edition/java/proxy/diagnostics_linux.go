@@ -10,24 +10,27 @@ import (
 )
 
 func inspectTCPInfo(conn net.Conn) *TCPKernelInfo {
-	tcpConn, ok := conn.(*net.TCPConn)
-	if !ok {
+	sc := unwrapSyscallConn(conn)
+	if sc == nil {
 		return &TCPKernelInfo{Supported: false}
 	}
-	rawConn, err := tcpConn.SyscallConn()
+	rawConn, err := sc.SyscallConn()
 	if err != nil {
 		return &TCPKernelInfo{Supported: false}
 	}
 
 	var (
-		info     *unix.TCPInfo
-		sockErr  error
-		outq     int
-		outqErr  error
+		info    *unix.TCPInfo
+		sockErr error
+		outq    int
+		outqErr error
+		inq     int
+		inqErr  error
 	)
 	ctrlErr := rawConn.Control(func(fd uintptr) {
 		info, sockErr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
 		outq, outqErr = unix.IoctlGetInt(int(fd), unix.TIOCOUTQ)
+		inq, inqErr = unix.IoctlGetInt(int(fd), unix.TIOCINQ)
 	})
 	if ctrlErr != nil || sockErr != nil || info == nil {
 		return &TCPKernelInfo{Supported: false}
@@ -53,6 +56,12 @@ func inspectTCPInfo(conn net.Conn) *TCPKernelInfo {
 		sendQueue = &q
 	}
 
+	var recvQueue *int64
+	if inqErr == nil && inq >= 0 {
+		q := int64(inq)
+		recvQueue = &q
+	}
+
 	return &TCPKernelInfo{
 		Supported:         true,
 		KernelRttMs:       &rttMs,
@@ -63,5 +72,6 @@ func inspectTCPInfo(conn net.Conn) *TCPKernelInfo {
 		SndCwnd:           &sndCwnd,
 		SndMss:            &sndMss,
 		SendQueueBytes:    sendQueue,
+		RecvQueueBytes:    recvQueue,
 	}
 }

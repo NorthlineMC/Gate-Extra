@@ -401,8 +401,11 @@ func (lm *ListenerManager) Start(ctx context.Context, primaryBind string) error 
 	if len(initial) == 0 {
 		return nil
 	}
-	_, err = lm.Reconcile(initial)
-	return err
+	if _, err = lm.Reconcile(initial); err != nil {
+		lm.Stop()
+		return err
+	}
+	return nil
 }
 
 // Stop stops all dedicated extra listeners, health checker, and insights tracker.

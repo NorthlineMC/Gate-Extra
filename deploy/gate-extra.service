@@ -13,8 +13,10 @@ Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM
 TimeoutStopSec=15s
+LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectHome=true
 ProtectSystem=full
 ReadWritePaths=/opt/gate-extra
 

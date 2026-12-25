@@ -83,6 +83,7 @@ type TCPKernelInfo struct {
 	SndCwnd           *int64   `json:"sndCwnd,omitempty"`
 	SndMss            *int64   `json:"sndMss,omitempty"`
 	SendQueueBytes    *int64   `json:"sendQueueBytes,omitempty"`
+	RecvQueueBytes    *int64   `json:"recvQueueBytes,omitempty"`
 }
 
 // TrafficDiagnostic reports cumulative forwarded bytes on Gate Extra.

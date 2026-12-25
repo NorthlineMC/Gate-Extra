@@ -419,6 +419,14 @@ func dialSOCKS5(ctx context.Context, spec OutboundSpec, targetAddr string) (net.
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		_ = conn.SetDeadline(deadline)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer func() {
+		if !ok {
+			stopCancel()
+		}
+	}()
 
 	hasAuth := spec.Username != "" || spec.Password != ""
 	var greeting []byte
@@ -527,6 +535,9 @@ func dialSOCKS5(ctx context.Context, spec OutboundSpec, targetAddr string) (net.
 		return nil, fmt.Errorf("socks5 read bound addr: %w", err)
 	}
 
+	if !stopCancel() {
+		return nil, fmt.Errorf("socks5 connect canceled: %w", ctx.Err())
+	}
 	_ = conn.SetDeadline(time.Time{})
 	ok = true
 	return conn, nil
@@ -555,6 +566,14 @@ func dialHTTPConnect(ctx context.Context, spec OutboundSpec, targetAddr string) 
 	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
 		_ = conn.SetDeadline(deadline)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer func() {
+		if !ok {
+			stopCancel()
+		}
+	}()
 
 	var reqBuf strings.Builder
 	reqBuf.WriteString("CONNECT ")
@@ -584,6 +603,9 @@ func dialHTTPConnect(ctx context.Context, spec OutboundSpec, targetAddr string) 
 		return nil, fmt.Errorf("http_connect proxy rejected tunnel: %s", resp.Status)
 	}
 
+	if !stopCancel() {
+		return nil, fmt.Errorf("http_connect canceled: %w", ctx.Err())
+	}
 	_ = conn.SetDeadline(time.Time{})
 	ok = true
 	if br.Buffered() > 0 {
@@ -599,4 +621,18 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.br.Read(p)
+}
+
+// Unwrap exposes the underlying net.Conn so Linux kernel socket inspection
+// (TCP_INFO / TIOCOUTQ / TIOCINQ) can reach *net.TCPConn through HTTP CONNECT tunnels.
+func (c *bufferedConn) Unwrap() net.Conn {
+	return c.Conn
+}
+
+// CloseWrite preserves TCP half-close semantics through HTTP CONNECT buffered connections.
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return net.ErrClosed
 }

@@ -59,6 +59,7 @@ type healthTarget struct {
 	consecutiveSuccesses int
 	lastCheckedAt        time.Time
 	lastError            string
+	inFlight             bool
 }
 
 // HealthChecker performs active TCP and Minecraft SLP health probes against configured backends.
@@ -264,20 +265,30 @@ func (hc *HealthChecker) ProbeAllNow(ctx context.Context) {
 
 func (hc *HealthChecker) probeDue(ctx context.Context) {
 	now := time.Now()
-	hc.mu.RLock()
+	hc.mu.Lock()
 	due := make([]*healthTarget, 0)
 	for _, t := range hc.targets {
-		if !t.enabled {
+		if !t.enabled || t.inFlight {
 			continue
 		}
 		if t.lastCheckedAt.IsZero() || now.Sub(t.lastCheckedAt) >= t.interval {
+			t.inFlight = true
 			due = append(due, t)
 		}
 	}
-	hc.mu.RUnlock()
+	hc.mu.Unlock()
 
 	for _, t := range due {
-		go hc.probeTarget(ctx, t)
+		hc.wg.Add(1)
+		go func(target *healthTarget) {
+			defer hc.wg.Done()
+			defer func() {
+				hc.mu.Lock()
+				target.inFlight = false
+				hc.mu.Unlock()
+			}()
+			hc.probeTarget(ctx, target)
+		}(t)
 	}
 }
 

@@ -102,6 +102,16 @@ type telemetryWireConn struct {
 
 func (c telemetryWireConn) TelemetryWireConn() *connectiontelemetry.TrackedConn { return c.wire }
 
+// Unwrap exposes the underlying wire connection so kernel socket inspection
+// (e.g. Linux TCP_INFO, TIOCOUTQ, TIOCINQ) can reach the raw *net.TCPConn
+// even when PROXY protocol framing is active.
+func (c telemetryWireConn) Unwrap() net.Conn {
+	if c.wire != nil {
+		return c.wire
+	}
+	return c.Conn
+}
+
 // CloseWrite must reach the raw TCP transport even though the outer connection
 // may be a PROXY decoder. Lite's tunnel uses this to preserve the other copy
 // direction after a peer half-closes.
