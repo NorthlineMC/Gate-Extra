@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.1.1)'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          cache: true
+          go-version-file: go.mod
+
+      - name: Build Windows & Linux binaries
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          mkdir -p dist
+          LDFLAGS="-s -w -X 'go.minekube.com/gate/pkg/version.Version=${TAG}'"
+
+          echo "Building gate-extra ${TAG} (windows/amd64)..."
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o "dist/gate-extra_${VERSION}_windows_amd64.exe" .
+
+          echo "Building gate-extra ${TAG} (linux/amd64)..."
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o "dist/gate-extra_${VERSION}_linux_amd64" .
+
+          echo "Building gate-extra ${TAG} (linux/arm64)..."
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o "dist/gate-extra_${VERSION}_linux_arm64" .
+
+          chmod +x "dist/gate-extra_${VERSION}_linux_amd64" "dist/gate-extra_${VERSION}_linux_arm64"
+          "./dist/gate-extra_${VERSION}_linux_amd64" --version
+
+          (cd dist && sha256sum "gate-extra_${VERSION}_windows_amd64.exe" "gate-extra_${VERSION}_linux_amd64" "gate-extra_${VERSION}_linux_arm64" > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          cat > release-notes.md <<EOF
+          ## Gate Extra ${TAG}
+
+          Unofficial derivative of [Minekube Gate](https://github.com/minekube/gate) (based on v0.84.17) adding native single-process multi-listener forwarding, real-time Network Insights & Network Doctor, advanced outbound routing, high availability, security guards, and Minecraft protocol enhancements.
+
+          ### Downloads
+          - **Windows (x64)**: \`gate-extra_${VERSION}_windows_amd64.exe\`
+          - **Linux (x64 / amd64)**: \`gate-extra_${VERSION}_linux_amd64\`
+          - **Linux (ARM64)**: \`gate-extra_${VERSION}_linux_arm64\`
+          - **SHA-256 Checksums**: \`checksums.txt\`
+
+          ### Highlights
+          - Native single-process multi-port & single-port multi-domain forwarding (\`extra.listeners\`) with zero-downtime incremental hot-reload and atomic rollback.
+          - Real-time Network Insights & Network Doctor (\`/extra/v1/insights/*\`, \`/extra/v1/diagnostics\`) with Linux kernel \`TCP_INFO\` / \`TIOCOUTQ\` / \`TIOCINQ\` telemetry.
+          - Advanced outbound routing (Direct, SOCKS5, HTTP CONNECT, custom bind IP / Linux \`SO_BINDTODEVICE\`, IPv4/IPv6/dual-stack, SRV + dynamic DNS cache, multi-candidate selection, Route Benchmark).
+          - High availability (TCP & Minecraft SLP health checks, weighted load balancing, primary/backup failover, connection draining, maintenance mode).
+          - Security guard (IP/CIDR allow/deny lists, per-IP connection & rate limits, SLP rate limiting, handshake timeout, anomaly temp-ban, loop protection, Bearer auth for \`/extra/v1/*\`).
+          - Minecraft protocol enhancements (ZBProxy-informed per-route Hypixel optimization, PROXY Protocol send/receive modes, Vanilla/Paper/Fabric/Forge/NeoForge/26.4+ handshake suffix preservation, Lite custom MOTD/favicon/version).
+
+          ### Attribution
+          - Upstream proxy core: [Minekube Gate](https://github.com/minekube/gate) (Apache-2.0)
+          - Hypixel optimization & stream pooling inspiration: [ZBProxy](https://github.com/layou233/ZBProxy) (Apache-2.0)
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --notes-file release-notes.md --title "Gate Extra ${TAG}"
+          else
+            gh release create "${TAG}" dist/* \
+              --title "Gate Extra ${TAG}" \
+              --notes-file release-notes.md \
+              --latest
+          fi
