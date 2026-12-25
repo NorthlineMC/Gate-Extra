@@ -111,7 +111,7 @@ func readRepoFile(t *testing.T, path string) string {
 	if err != nil {
 		t.Fatalf("reading %s: %v", path, err)
 	}
-	return string(b)
+	return strings.ReplaceAll(string(b), "\r\n", "\n")
 }
 
 // TestAcceptedCryptoRecordNamesEverySite is the record's own content contract: every
