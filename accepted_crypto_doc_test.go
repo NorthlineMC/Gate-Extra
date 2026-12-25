@@ -156,16 +156,6 @@ func TestAcceptedCryptoRecordNamesEverySite(t *testing.T) {
 	}
 }
 
-// TestAgentsMemoryPointsAtAcceptedCryptoRecord mirrors the Velocity sync guard: a committed
-// file nobody is pointed at is only marginally better than the archaeology it replaced.
-func TestAgentsMemoryPointsAtAcceptedCryptoRecord(t *testing.T) {
-	agents := readRepoFile(t, "AGENTS.md")
-	if !strings.Contains(agents, acceptedCryptoDocPath) {
-		t.Errorf("AGENTS.md does not mention %s; the record needs one pointer from the project "+
-			"memory to be found without archaeology", acceptedCryptoDocPath)
-	}
-}
-
 // TestAcceptedCryptoSitesCarryPointerComment keeps the record and the code in step: each
 // accepted site must still point at the record from the source, at the symbol the record
 // names, and the pinned primitives must still be the accepted ones.

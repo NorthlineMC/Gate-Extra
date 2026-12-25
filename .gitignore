@@ -1,8 +1,33 @@
-.idea
-.yarn
-/.web/docs/.vitepress/cache
-tmp
-.geyser
-./gate
-.DS_Store
+# Binaries & build outputs
+/gate
+/gate-extra
+*.exe
+*.test
+*.out
+coverage.out
+dist/
+build/
+
+# Runtime & temporary files
+data/
+tmp/
+.geyser/
 config-forge-test.yml
+*.log
+*.pid
+*.tmp
+*.bak
+
+# Environment & secrets
+.env
+.env.*
+
+# IDE, OS & AI agent metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+.agents/
+.claude/
+AGENTS.md
+CLAUDE.md
