@@ -34,16 +34,51 @@ type (
 		CachePingTTL  configutil.Duration              `json:"cachePingTTL,omitempty" yaml:"cachePingTTL,omitempty"` // 0 = default, < 0 = disabled
 		Fallback      *Status                          `json:"fallback,omitempty" yaml:"fallback,omitempty"`         // nil = disabled
 		ProxyProtocol bool                             `json:"proxyProtocol,omitempty" yaml:"proxyProtocol,omitempty"`
+		// ProxyProtocolMode controls PROXY protocol direction: "off", "send", "receive", or "both".
+		// When empty, falls back to ProxyProtocol (true -> "send", false -> "off").
+		ProxyProtocolMode ProxyProtocolMode `json:"proxyProtocolMode,omitempty" yaml:"proxyProtocolMode,omitempty"`
 		// Deprecated: use TCPShieldRealIP instead.
-		RealIP            bool     `json:"realIP,omitempty" yaml:"realIP,omitempty"`
-		TCPShieldRealIP   bool     `json:"tcpShieldRealIP,omitempty" yaml:"tcpShieldRealIP,omitempty"`
-		ModifyVirtualHost bool     `json:"modifyVirtualHost,omitempty" yaml:"modifyVirtualHost,omitempty"`
+		RealIP            bool `json:"realIP,omitempty" yaml:"realIP,omitempty"`
+		TCPShieldRealIP   bool `json:"tcpShieldRealIP,omitempty" yaml:"tcpShieldRealIP,omitempty"`
+		ModifyVirtualHost bool `json:"modifyVirtualHost,omitempty" yaml:"modifyVirtualHost,omitempty"`
 		// HypixelOptimization enables ZBProxy-inspired Hypixel compatibility:
 		// rewrites handshake ServerAddress & Port to the target (preserving FML/query suffixes),
 		// resolves _minecraft._tcp SRV records, and disables PROXY/TCPShield headers.
 		// Default false so standard Minecraft servers are unaffected.
-		HypixelOptimization bool     `json:"hypixelOptimization,omitempty" yaml:"hypixelOptimization,omitempty"`
-		Strategy            Strategy `json:"strategy,omitempty" yaml:"strategy,omitempty"`
+		HypixelOptimization bool `json:"hypixelOptimization,omitempty" yaml:"hypixelOptimization,omitempty"`
+		// PreserveHandshakeSuffix preserves Forge/NeoForge/Fabric/Paper/26.4+ handshake
+		// suffixes when rewriting virtual hosts. Nil defaults to true.
+		PreserveHandshakeSuffix *bool                 `json:"preserveHandshakeSuffix,omitempty" yaml:"preserveHandshakeSuffix,omitempty"`
+		Strategy                Strategy              `json:"strategy,omitempty" yaml:"strategy,omitempty"`
+		StatusOverride          *StatusOverrideConfig `json:"statusOverride,omitempty" yaml:"statusOverride,omitempty"`
+		Maintenance             *MaintenanceConfig    `json:"maintenance,omitempty" yaml:"maintenance,omitempty"`
+		Outbound                string                `json:"outbound,omitempty" yaml:"outbound,omitempty"`
+		Outbounds               []string              `json:"outbounds,omitempty" yaml:"outbounds,omitempty"`
+		OutboundStrategy        string                `json:"outboundStrategy,omitempty" yaml:"outboundStrategy,omitempty"`
+		BackupBackends          configutil.SingleOrMulti[string] `json:"backupBackends,omitempty" yaml:"backupBackends,omitempty"`
+		Weights                 []int                 `json:"weights,omitempty" yaml:"weights,omitempty"`
+		ResolveSRV              *bool                 `json:"resolveSRV,omitempty" yaml:"resolveSRV,omitempty"`
+		DNSTTL                  configutil.Duration   `json:"dnsTTL,omitempty" yaml:"dnsTTL,omitempty"`
+	}
+	// ProxyProtocolMode controls PROXY protocol handling per route.
+	ProxyProtocolMode string
+	// StatusOverrideConfig defines a custom Lite Server List Ping response.
+	StatusOverrideConfig struct {
+		Enabled       bool   `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+		MOTD          string `json:"motd,omitempty" yaml:"motd,omitempty"`
+		VersionName   string `json:"versionName,omitempty" yaml:"versionName,omitempty"`
+		Protocol      int    `json:"protocol,omitempty" yaml:"protocol,omitempty"`
+		MaxPlayers    int    `json:"maxPlayers,omitempty" yaml:"maxPlayers,omitempty"`
+		OnlinePlayers int    `json:"onlinePlayers,omitempty" yaml:"onlinePlayers,omitempty"`
+		Favicon       string `json:"favicon,omitempty" yaml:"favicon,omitempty"`
+	}
+	// MaintenanceConfig defines offline maintenance MOTD & disconnect settings.
+	MaintenanceConfig struct {
+		Enabled           bool   `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+		MOTD              string `json:"motd,omitempty" yaml:"motd,omitempty"`
+		VersionName       string `json:"versionName,omitempty" yaml:"versionName,omitempty"`
+		Favicon           string `json:"favicon,omitempty" yaml:"favicon,omitempty"`
+		DisconnectMessage string `json:"disconnectMessage,omitempty" yaml:"disconnectMessage,omitempty"`
 	}
 	Status struct {
 		MOTD    *configutil.Component `yaml:"motd,omitempty" json:"motd,omitempty"`
@@ -80,6 +115,81 @@ func (r *Route) CachePingEnabled() bool { return r.GetCachePingTTL() > 0 }
 // GetTCPShieldRealIP returns the configured TCPShieldRealIP or deprecated RealIP value.
 func (r *Route) GetTCPShieldRealIP() bool { return r.TCPShieldRealIP || r.RealIP }
 
+const (
+	ProxyProtocolOff     ProxyProtocolMode = "off"
+	ProxyProtocolSend    ProxyProtocolMode = "send"
+	ProxyProtocolReceive ProxyProtocolMode = "receive"
+	ProxyProtocolBoth    ProxyProtocolMode = "both"
+)
+
+var allowedProxyProtocolModes = []ProxyProtocolMode{
+	ProxyProtocolOff,
+	ProxyProtocolSend,
+	ProxyProtocolReceive,
+	ProxyProtocolBoth,
+}
+
+var allowedOutboundStrategies = []string{
+	"sequential",
+	"lowest_latency",
+	"highest_success",
+	"auto",
+}
+
+// EffectiveProxyProtocolMode returns the resolved PROXY protocol mode, preserving
+// backwards compatibility with the legacy boolean ProxyProtocol field.
+func (r *Route) EffectiveProxyProtocolMode() ProxyProtocolMode {
+	if r == nil {
+		return ProxyProtocolOff
+	}
+	if r.ProxyProtocolMode != "" {
+		return r.ProxyProtocolMode
+	}
+	if r.ProxyProtocol {
+		return ProxyProtocolSend
+	}
+	return ProxyProtocolOff
+}
+
+// ShouldSendProxyProtocol reports whether a PROXY protocol header should be written to backends.
+// Hypixel optimization always suppresses outbound PROXY headers.
+func (r *Route) ShouldSendProxyProtocol() bool {
+	if r == nil || r.HypixelOptimization {
+		return false
+	}
+	mode := r.EffectiveProxyProtocolMode()
+	return mode == ProxyProtocolSend || mode == ProxyProtocolBoth
+}
+
+// ShouldReceiveProxyProtocol reports whether inbound client connections should parse a PROXY header.
+func (r *Route) ShouldReceiveProxyProtocol() bool {
+	if r == nil {
+		return false
+	}
+	mode := r.EffectiveProxyProtocolMode()
+	return mode == ProxyProtocolReceive || mode == ProxyProtocolBoth
+}
+
+// GetPreserveHandshakeSuffix reports whether Forge/NeoForge/Fabric/Paper/26.4+ suffixes
+// should be preserved when rewriting virtual hosts (defaults to true).
+func (r *Route) GetPreserveHandshakeSuffix() bool {
+	if r == nil || r.PreserveHandshakeSuffix == nil {
+		return true
+	}
+	return *r.PreserveHandshakeSuffix
+}
+
+// GetResolveSRV reports whether _minecraft._tcp SRV lookup is enabled for this route.
+func (r *Route) GetResolveSRV() bool {
+	if r == nil {
+		return false
+	}
+	if r.ResolveSRV != nil {
+		return *r.ResolveSRV
+	}
+	return r.HypixelOptimization
+}
+
 // Strategy represents a load balancing strategy for lite mode routes.
 type Strategy string
 
@@ -98,6 +208,9 @@ const (
 
 	// StrategyLowestLatency selects the backend with the lowest ping response time.
 	StrategyLowestLatency Strategy = "lowest-latency"
+
+	// StrategyWeighted selects backends proportionally to configured weights.
+	StrategyWeighted Strategy = "weighted"
 )
 
 var allowedStrategies = []Strategy{
@@ -106,6 +219,7 @@ var allowedStrategies = []Strategy{
 	StrategyRoundRobin,
 	StrategyLeastConnections,
 	StrategyLowestLatency,
+	StrategyWeighted,
 }
 
 func (c Config) Validate() (warns []error, errs []error) {
@@ -126,6 +240,17 @@ func (c Config) Validate() (warns []error, errs []error) {
 		}
 		if !slices.Contains(allowedStrategies, ep.Strategy) && ep.Strategy != "" {
 			e("Route %d: invalid strategy '%s', allowed: %v", i, ep.Strategy, allowedStrategies)
+		}
+		if ep.ProxyProtocolMode != "" && !slices.Contains(allowedProxyProtocolModes, ep.ProxyProtocolMode) {
+			e("Route %d: invalid proxyProtocolMode '%s', allowed: %v", i, ep.ProxyProtocolMode, allowedProxyProtocolModes)
+		}
+		if ep.OutboundStrategy != "" && !slices.Contains(allowedOutboundStrategies, ep.OutboundStrategy) {
+			e("Route %d: invalid outboundStrategy '%s', allowed: %v", i, ep.OutboundStrategy, allowedOutboundStrategies)
+		}
+		for wIdx, weight := range ep.Weights {
+			if weight < 0 {
+				e("Route %d: weights[%d] must be >= 0, got %d", i, wIdx, weight)
+			}
 		}
 
 		// Validate parameter usage in backend addresses

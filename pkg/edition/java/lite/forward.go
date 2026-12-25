@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/jellydator/ttlcache/v3"
-	"go.minekube.com/gate/pkg/edition/java/internal/protoutil"
 	"go.minekube.com/gate/pkg/edition/java/lite/config"
 	"go.minekube.com/gate/pkg/edition/java/netmc"
 	"go.minekube.com/gate/pkg/edition/java/proto/codec"
@@ -31,6 +29,18 @@ import (
 	"go.minekube.com/gate/pkg/util/netutil"
 	"golang.org/x/sync/singleflight"
 )
+
+// TrackedConnectionHandle updates live telemetry for a single forwarded connection.
+type TrackedConnectionHandle interface {
+	SetBackend(backendAddr, outbound string, dialLatency time.Duration, backendConn net.Conn)
+	AddTraffic(ingressDelta, egressDelta int64)
+	Close(reason string)
+}
+
+// ConnectionInsightsRecorder records live per-connection network insights.
+type ConnectionInsightsRecorder interface {
+	TrackConnection(listenerID, listenAddr, clientAddr, virtualHost string, protocol int, clientConn net.Conn) TrackedConnectionHandle
+}
 
 // IsConnectionRefused returns true if err indicates a connection refused error.
 // These errors are common when backends are down and should use debug logging.
@@ -64,15 +74,58 @@ func Forward(
 		return
 	}
 
+	hooks := strategyManager.ForwardHooks()
+
+	// Check global or per-route maintenance mode before dialing any backend.
+	var globalMaint *config.MaintenanceConfig
+	if hooks.GlobalMaintenance != nil {
+		globalMaint = hooks.GlobalMaintenance()
+	}
+	if EffectiveMaintenance(globalMaint, route.Maintenance) != nil {
+		msg := MaintenanceDisconnectMessage(globalMaint, route.Maintenance)
+		sendLoginDisconnect(src, msg)
+		return
+	}
+
+	// Reject new login connections when draining is active.
+	if hooks.IsDraining != nil && hooks.IsDraining() {
+		sendLoginDisconnect(src, "Proxy is currently draining for maintenance. Please reconnect shortly.")
+		return
+	}
+
+	var connHandle TrackedConnectionHandle
+	disconnectReason := "normal_eof"
+	if hooks.Insights != nil {
+		listenAddr := ""
+		if src.LocalAddr() != nil {
+			listenAddr = src.LocalAddr().String()
+		}
+		clientAddr := ""
+		if src.RemoteAddr() != nil {
+			clientAddr = src.RemoteAddr().String()
+		}
+		connHandle = hooks.Insights.TrackConnection(routeHost, listenAddr, clientAddr, ClearVirtualHost(handshake.ServerAddress), handshake.ProtocolVersion, src)
+		defer func() {
+			connHandle.Close(disconnectReason)
+		}()
+	}
+
 	// Find a backend to dial successfully.
 	if observed {
 		observation.Observe(client.Context(), connectiontelemetry.BackendStage, connectiontelemetry.OutcomeUnknown)
 	}
+	var chosenOutbound string
+	var dialLatency time.Duration
 	backendAddr, log, dst, err := tryBackends(nextBackend, func(log logr.Logger, backendAddr string) (logr.Logger, net.Conn, error) {
-		conn, err := dialRoute(client.Context(), dialTimeout, src.RemoteAddr(), route, backendAddr, handshake, pc, false)
+		conn, ob, dur, err := dialRouteWithOutbound(client.Context(), dialTimeout, src.RemoteAddr(), route, backendAddr, handshake, pc, false, hooks.Outbounds)
+		if err == nil {
+			chosenOutbound = ob
+			dialLatency = dur
+		}
 		return log, conn, err
 	})
 	if err != nil {
+		disconnectReason = "backend_dial_failed"
 		if observed {
 			observation.Observe(client.Context(), connectiontelemetry.BackendStage, connectiontelemetry.BackendFailed)
 		}
@@ -80,7 +133,12 @@ func Forward(
 	}
 	defer func() { _ = dst.Close() }()
 
+	if connHandle != nil {
+		connHandle.SetBackend(backendAddr, chosenOutbound, dialLatency, dst)
+	}
+
 	if err = emptyReadBuff(client, dst); err != nil {
+		disconnectReason = "client_buffer_error"
 		if observed {
 			observation.Observe(client.Context(), connectiontelemetry.Closed, connectiontelemetry.Failed)
 		}
@@ -92,12 +150,31 @@ func Forward(
 	decrementConnection := strategyManager.TrackConnection(routeHost, backendAddr)
 	defer decrementConnection()
 
-	log.Info("forwarding connection", "backendAddr", backendAddr)
+	log.Info("forwarding connection", "backendAddr", backendAddr, "outbound", chosenOutbound)
 	if observed {
 		observation.SetKind(connectiontelemetry.Gameplay)
 		observation.Observe(client.Context(), connectiontelemetry.Play, connectiontelemetry.Success)
 	}
-	pipe(log, src, dst)
+	disconnectReason = pipeWithHandle(log, src, dst, connHandle)
+}
+
+func sendLoginDisconnect(dst net.Conn, reason string) {
+	if dst == nil {
+		return
+	}
+	jsonReason, err := json.Marshal(map[string]string{"text": reason})
+	if err != nil {
+		return
+	}
+	var payload bytes.Buffer
+	_ = util.WriteVarInt(&payload, 0x00) // Login Disconnect packet ID
+	_ = util.WriteVarInt(&payload, len(jsonReason))
+	payload.Write(jsonReason)
+
+	var lenBuf [5]byte
+	n := encodeVarInt(lenBuf[:], payload.Len())
+	bufs := net.Buffers{lenBuf[:n], payload.Bytes()}
+	_, _ = bufs.WriteTo(dst)
 }
 
 // errAllBackendsFailed is returned when all backends failed to dial.
@@ -180,6 +257,10 @@ func copyConnStream(to, from net.Conn) (int64, error) {
 }
 
 func pipe(log logr.Logger, src, dst net.Conn) {
+	pipeWithHandle(log, src, dst, nil)
+}
+
+func pipeWithHandle(log logr.Logger, src, dst net.Conn, handle TrackedConnectionHandle) string {
 	// disable deadlines
 	var zero time.Time
 	_ = src.SetDeadline(zero)
@@ -191,20 +272,41 @@ func pipe(log logr.Logger, src, dst net.Conn) {
 		bytes     int64
 	}
 	results := make(chan copyResult, 2)
-	copyOne := func(direction string, to, from net.Conn, counter *atomic.Int64) {
+	copyOne := func(direction string, to, from net.Conn, counter *atomic.Int64, isIngress bool) {
 		n, err := copyConnStream(to, from)
-		if n > 0 && counter != nil {
-			counter.Add(n)
+		if n > 0 {
+			if counter != nil {
+				counter.Add(n)
+			}
+			if handle != nil {
+				if isIngress {
+					handle.AddTraffic(n, 0)
+				} else {
+					handle.AddTraffic(0, n)
+				}
+			}
 		}
 		if log.Enabled() {
 			log.V(1).Info("done copying "+direction, "bytes", n, "error", err)
 		}
 		results <- copyResult{direction: direction, bytes: n, err: err}
 	}
-	go copyOne("client -> backend", dst, src, &totalIngressBytes)
-	go copyOne("backend -> client", src, dst, &totalEgressBytes)
+	go copyOne("client -> backend", dst, src, &totalIngressBytes, true)
+	go copyOne("backend -> client", src, dst, &totalEgressBytes, false)
 
 	first := <-results
+	reason := "normal_eof"
+	if first.err != nil {
+		if first.direction == "client -> backend" {
+			reason = "client_io_error"
+		} else {
+			reason = "backend_io_error"
+		}
+	} else if first.direction == "client -> backend" {
+		reason = "client_closed"
+	} else {
+		reason = "backend_closed"
+	}
 	// EOF is a TCP half-close, not an instruction to discard bytes travelling in
 	// the other direction. Propagate it with CloseWrite when supported, then
 	// join both copy workers. An actual copy error makes the tunnel unusable, so
@@ -236,6 +338,7 @@ func pipe(log logr.Logger, src, dst net.Conn) {
 	// worker survives this function.
 	_ = src.Close()
 	_ = dst.Close()
+	return reason
 }
 
 func closeWrite(conn net.Conn) bool {
@@ -309,25 +412,47 @@ func findRoute(
 		return log, src, route, host, nil, errors.New("no backend configured for route")
 	}
 
-	tryBackends := route.Backend.Copy()
-	for i := range tryBackends {
-		tryBackends[i] = substituteBackendParams(tryBackends[i], groups)
+	// Build tiered candidate pools for HA failover:
+	// 1. Healthy primary backends
+	// 2. Healthy backup backends
+	// 3. Unhealthy primary backends (last-resort fallback if health checks lag)
+	// 4. Unhealthy backup backends
+	primaries := route.Backend.Copy()
+	for i := range primaries {
+		primaries[i] = substituteBackendParams(primaries[i], groups)
 	}
-	nextBackend = func() (string, logr.Logger, bool) {
-		if len(tryBackends) == 0 {
-			return "", log, false
-		}
+	backups := route.BackupBackends.Copy()
+	for i := range backups {
+		backups[i] = substituteBackendParams(backups[i], groups)
+	}
 
-		// Always use strategy manager (it handles empty strategy as sequential default)
-		backendAddr, newLog, ok := strategyManager.GetNextBackend(log, route, host, tryBackends)
-		if !ok {
-			return "", log, false
+	var healthyPrimary, unhealthyPrimary []string
+	for _, b := range primaries {
+		if strategyManager.IsBackendHealthy(b) {
+			healthyPrimary = append(healthyPrimary, b)
+		} else {
+			unhealthyPrimary = append(unhealthyPrimary, b)
 		}
+	}
+	var healthyBackup, unhealthyBackup []string
+	for _, b := range backups {
+		if strategyManager.IsBackendHealthy(b) {
+			healthyBackup = append(healthyBackup, b)
+		} else {
+			unhealthyBackup = append(unhealthyBackup, b)
+		}
+	}
 
-		// Remove selected backend from list to avoid retrying it
-		for i, backend := range tryBackends {
+	tiers := [][]string{healthyPrimary, healthyBackup, unhealthyPrimary, unhealthyBackup}
+	tierIdx := 0
+
+	removeSelected := func(pool []string, backendAddr string) []string {
+		for i, backend := range pool {
 			normalizedBackend, err := netutil.Parse(backend, src.RemoteAddr().Network())
 			if err != nil {
+				if backend == backendAddr {
+					return append(pool[:i], pool[i+1:]...)
+				}
 				continue
 			}
 			normalizedAddr := normalizedBackend.String()
@@ -345,49 +470,61 @@ func findRoute(
 			}
 
 			if normalizedAddr == selectedAddr {
-				tryBackends = append(tryBackends[:i], tryBackends[i+1:]...)
-				break
+				return append(pool[:i], pool[i+1:]...)
 			}
 		}
+		if len(pool) > 0 {
+			return pool[1:]
+		}
+		return pool
+	}
 
+	nextBackend = func() (string, logr.Logger, bool) {
+		for tierIdx < len(tiers) && len(tiers[tierIdx]) == 0 {
+			tierIdx++
+		}
+		if tierIdx >= len(tiers) {
+			return "", log, false
+		}
+
+		// Always use strategy manager (it handles empty strategy as sequential default)
+		backendAddr, newLog, ok := strategyManager.GetNextBackend(log, route, host, tiers[tierIdx])
+		if !ok {
+			return "", log, false
+		}
+
+		tiers[tierIdx] = removeSelected(tiers[tierIdx], backendAddr)
 		return backendAddr, newLog.WithValues("backendAddr", backendAddr), true
 	}
 
 	return log, src, route, host, nextBackend, nil
 }
 
-// resolveBackendDialAddr resolves Minecraft _minecraft._tcp SRV records when
-// HypixelOptimization is enabled and backendAddr uses a domain name.
-// Falls back cleanly to backendAddr when target is an IP or no SRV record exists.
-// Inspired by ZBProxy (Apache-2.0, https://github.com/layou233/ZBProxy).
-func resolveBackendDialAddr(ctx context.Context, backendAddr string, resolveSRV bool) (dialAddr string, targetHost string, targetPort int) {
-	host, portStr, err := net.SplitHostPort(backendAddr)
-	if err != nil {
-		host = backendAddr
-		targetPort = 25565
-		dialAddr = net.JoinHostPort(host, "25565")
-	} else {
-		p, pErr := strconv.Atoi(portStr)
-		if pErr != nil || p < 1 || p > 65535 {
-			p = 25565
+// resolveBackendDialAddr resolves Minecraft _minecraft._tcp SRV records using
+// the shared DNSCache when SRV resolution is enabled and backendAddr uses a domain name.
+func resolveBackendDialAddr(ctx context.Context, backendAddr string, resolveSRV bool, dnsTTL time.Duration) (dialAddr string, targetHost string, targetPort int) {
+	return defaultDNSCache.ResolveBackend(ctx, backendAddr, resolveSRV, dnsTTL)
+}
+
+func routeOutboundCandidates(route *config.Route) []string {
+	if route == nil {
+		return nil
+	}
+	if len(route.Outbounds) > 0 {
+		out := make([]string, 0, len(route.Outbounds))
+		for _, name := range route.Outbounds {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				out = append(out, trimmed)
+			}
 		}
-		targetPort = p
-		dialAddr = backendAddr
-	}
-	targetHost = strings.TrimSuffix(strings.TrimSpace(host), ".")
-	if !resolveSRV || targetHost == "" || net.ParseIP(targetHost) != nil || strings.EqualFold(targetHost, "localhost") {
-		return dialAddr, targetHost, targetPort
-	}
-	srvCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	_, srvs, srvErr := net.DefaultResolver.LookupSRV(srvCtx, "minecraft", "tcp", targetHost)
-	if srvErr == nil && len(srvs) > 0 {
-		srvHost := strings.TrimSuffix(srvs[0].Target, ".")
-		if srvHost != "" && srvs[0].Port > 0 {
-			dialAddr = net.JoinHostPort(srvHost, strconv.Itoa(int(srvs[0].Port)))
+		if len(out) > 0 {
+			return out
 		}
 	}
-	return dialAddr, targetHost, targetPort
+	if trimmed := strings.TrimSpace(route.Outbound); trimmed != "" {
+		return []string{trimmed}
+	}
+	return nil
 }
 
 func dialRoute(
@@ -400,14 +537,38 @@ func dialRoute(
 	handshakeCtx *proto.PacketContext,
 	forceUpdatePacketContext bool,
 ) (dst net.Conn, err error) {
+	dst, _, _, err = dialRouteWithOutbound(ctx, dialTimeout, srcAddr, route, backendAddr, handshake, handshakeCtx, forceUpdatePacketContext, nil)
+	return dst, err
+}
+
+func dialRouteWithOutbound(
+	ctx context.Context,
+	dialTimeout time.Duration,
+	srcAddr net.Addr,
+	route *config.Route,
+	backendAddr string,
+	handshake *packet.Handshake,
+	handshakeCtx *proto.PacketContext,
+	forceUpdatePacketContext bool,
+	outbounds *OutboundManager,
+) (dst net.Conn, chosenOutbound string, dialDuration time.Duration, err error) {
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
-	dialAddr, targetHost, targetPort := resolveBackendDialAddr(dialCtx, backendAddr, route.HypixelOptimization)
-	dialer := net.Dialer{
-		KeepAlive: 30 * time.Second,
+	dialAddr, targetHost, targetPort := resolveBackendDialAddr(dialCtx, backendAddr, route.GetResolveSRV(), time.Duration(route.DNSTTL))
+	candidates := routeOutboundCandidates(route)
+
+	t0 := time.Now()
+	if outbounds != nil && len(candidates) > 0 {
+		dst, chosenOutbound, dialDuration, err = outbounds.DialCandidates(dialCtx, candidates, route.OutboundStrategy, dialAddr, dialTimeout)
+	} else {
+		chosenOutbound = "direct"
+		dialer := net.Dialer{
+			KeepAlive: 30 * time.Second,
+		}
+		dst, err = dialer.DialContext(dialCtx, "tcp", dialAddr)
+		dialDuration = time.Since(t0)
 	}
-	dst, err = dialer.DialContext(dialCtx, "tcp", dialAddr)
 	if err != nil {
 		v := 0
 		if dialCtx.Err() != nil {
@@ -418,7 +579,7 @@ func dialRoute(
 		if IsConnectionRefused(err) {
 			v = 1
 		}
-		return nil, &errs.VerbosityError{
+		return nil, chosenOutbound, dialDuration, &errs.VerbosityError{
 			Verbosity: v,
 			Err:       fmt.Errorf("failed to connect to backend %s: %w", backendAddr, err),
 		}
@@ -430,35 +591,14 @@ func dialRoute(
 		}
 	}()
 
-	if route.ProxyProtocol && !route.HypixelOptimization {
-		header := protoutil.ProxyHeader(srcAddr, dst.RemoteAddr())
-		if _, err = header.WriteTo(dst); err != nil {
-			return dst, fmt.Errorf("failed to write proxy protocol header to backend: %w", err)
-		}
+	if err = WriteProxyProtocolHeader(dst, srcAddr, route.EffectiveProxyProtocolMode(), route.HypixelOptimization); err != nil {
+		return dst, chosenOutbound, dialDuration, err
 	}
 
-	if route.ModifyVirtualHost || route.HypixelOptimization {
-		clearedHost := ClearVirtualHost(handshake.ServerAddress)
-		backendHost := targetHost
-		if backendHost == "" {
-			backendHost = netutil.HostStr(backendAddr)
-		}
-		if !strings.EqualFold(clearedHost, backendHost) {
-			// Modify the handshake packet to use the backend host as virtual host.
-			// Replace only the host itself: Forge/FML (\x00FML...) and 26.4+ query properties
-			// after it remain intact so modded & modern clients stay compatible.
-			handshake.ServerAddress = strings.Replace(handshake.ServerAddress, clearedHost, backendHost, 1)
-			forceUpdatePacketContext = true
-		}
-		if route.HypixelOptimization && targetPort > 0 && handshake.Port != targetPort {
-			// Hypixel validates handshake port as well as ServerAddress; rewrite to target port.
-			handshake.Port = targetPort
-			forceUpdatePacketContext = true
-		}
+	if targetHost == "" {
+		targetHost = netutil.HostStr(backendAddr)
 	}
-	if route.GetTCPShieldRealIP() && !route.HypixelOptimization && IsTCPShieldRealIP(handshake.ServerAddress) {
-		// Modify the handshake packet to use TCPShieldRealIP of the client.
-		handshake.ServerAddress = TCPShieldRealIP(handshake.ServerAddress, srcAddr)
+	if RewriteHandshakeForRoute(handshake, route, targetHost, targetPort, srcAddr) {
 		forceUpdatePacketContext = true
 	}
 	if forceUpdatePacketContext {
@@ -467,10 +607,10 @@ func dialRoute(
 
 	// Forward handshake packet in a single vectorized writev syscall.
 	if err = writePacket(dst, handshakeCtx); err != nil {
-		return dst, fmt.Errorf("failed to write handshake packet to backend: %w", err)
+		return dst, chosenOutbound, dialDuration, fmt.Errorf("failed to write handshake packet to backend: %w", err)
 	}
 
-	return dst, nil
+	return dst, chosenOutbound, dialDuration, nil
 }
 
 func writePacket(dst net.Conn, pc *proto.PacketContext) error {
@@ -535,10 +675,22 @@ func ResolveStatusResponseWithGeneration(
 		return log, nil, err
 	}
 
+	hooks := strategyManager.ForwardHooks()
+	var globalMaint *config.MaintenanceConfig
+	if hooks.GlobalMaintenance != nil {
+		globalMaint = hooks.GlobalMaintenance()
+	}
+	if maintResp, maintErr := BuildMaintenanceStatusResponse(globalMaint, route.Maintenance, handshakeCtx.Protocol); maintErr == nil && maintResp != nil {
+		return log, maintResp, nil
+	}
+	if overrideResp, ovErr := BuildStatusOverrideResponse(route.StatusOverride, handshakeCtx.Protocol); ovErr == nil && overrideResp != nil {
+		return log, overrideResp, nil
+	}
+
 	_, log, res, err := tryBackends(nextBackend, func(log logr.Logger, backendAddr string) (logr.Logger, *packet.StatusResponse, error) {
 		// Measure status response time for latency tracking (better than dial time)
 		start := time.Now()
-		newLog, response, respErr := resolveStatusResponse(src, dialTimeout, routeGeneration, backendAddr, route, log, client, handshake, handshakeCtx, statusRequestCtx)
+		newLog, response, respErr := resolveStatusResponse(src, dialTimeout, routeGeneration, backendAddr, route, log, client, handshake, handshakeCtx, statusRequestCtx, hooks.Outbounds)
 		statusLatency := time.Since(start)
 
 		// Record latency for lowest-latency strategy (only on success)
@@ -702,6 +854,7 @@ func resolveStatusResponse(
 	handshake *packet.Handshake,
 	handshakeCtx *proto.PacketContext,
 	statusRequestCtx *proto.PacketContext,
+	outbounds *OutboundManager,
 ) (logr.Logger, *packet.StatusResponse, error) {
 	key := pingKey{backendAddr, proto.Protocol(handshake.ProtocolVersion), routeGeneration}
 
@@ -726,7 +879,7 @@ func resolveStatusResponse(
 		log.V(1).Info("resolving status")
 
 		ctx = logr.NewContext(ctx, log)
-		dst, err := dialRoute(ctx, dialTimeout, src.RemoteAddr(), route, backendAddr, handshake, handshakeCtx, route.CachePingEnabled())
+		dst, _, _, err := dialRouteWithOutbound(ctx, dialTimeout, src.RemoteAddr(), route, backendAddr, handshake, handshakeCtx, route.CachePingEnabled(), outbounds)
 		if err != nil {
 			return nil, fmt.Errorf("failed to dial route: %w", err)
 		}

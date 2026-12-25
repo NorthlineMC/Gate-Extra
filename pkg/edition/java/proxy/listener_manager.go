@@ -22,6 +22,22 @@ import (
 	"go.minekube.com/gate/pkg/version"
 )
 
+// DrainStateResponse is served by GET/POST /extra/v1/draining.
+type DrainStateResponse struct {
+	Draining          bool    `json:"draining"`
+	StartedAt         *string `json:"startedAt"`
+	TimeoutSeconds    int     `json:"timeoutSeconds"`
+	ActiveConnections int64   `json:"activeConnections"`
+	Reason            string  `json:"reason,omitempty"`
+}
+
+// DrainUpdateRequest is accepted by POST /extra/v1/draining.
+type DrainUpdateRequest struct {
+	Draining       bool   `json:"draining"`
+	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+}
+
 type listenerRouteTable struct {
 	routes     []liteconfig.Route
 	lines      []config.ListenerConfig
@@ -40,8 +56,9 @@ type managedListener struct {
 	lastErr           atomic.Pointer[string]
 }
 
-// ListenerManager manages multiple independent TCP proxy listeners as well as
-// single-port multi-domain VirtualHost routing with incremental hot-reload.
+// ListenerManager manages multiple independent TCP proxy listeners, single-port
+// multi-domain VirtualHost routing, outbounds, active backend health checks,
+// live network insights, connection draining, maintenance mode, and security guard.
 type ListenerManager struct {
 	proxy *Proxy
 
@@ -50,19 +67,229 @@ type ListenerManager struct {
 	started     bool
 	primaryAddr string
 	initial     []config.ListenerConfig
+	extraCfg    config.ExtraConfig
 	listeners   map[string]*managedListener
 	generation  atomic.Uint64
 	lastReload  config.ListenerReloadDiff
 
 	primaryTable atomic.Pointer[listenerRouteTable]
+
+	outbounds     *lite.OutboundManager
+	insights      *InsightsTracker
+	healthChecker *HealthChecker
+	securityGuard *SecurityGuard
+
+	drainMu      sync.RWMutex
+	draining     bool
+	drainStart   *time.Time
+	drainTimeout time.Duration
+	drainReason  string
 }
 
 // NewListenerManager creates a ListenerManager bound to p.
 func NewListenerManager(p *Proxy) *ListenerManager {
-	return &ListenerManager{
-		proxy:     p,
-		listeners: make(map[string]*managedListener),
+	om := lite.NewOutboundManager(nil)
+	hc := NewHealthChecker(om)
+	it := NewInsightsTracker()
+	sg := NewSecurityGuard(nil)
+
+	lm := &ListenerManager{
+		proxy:         p,
+		listeners:     make(map[string]*managedListener),
+		outbounds:     om,
+		insights:      it,
+		healthChecker: hc,
+		securityGuard: sg,
+		drainTimeout:  30 * time.Second,
 	}
+
+	it.SetStatusProvider(func() (draining bool, maintenance bool, secBlocked int64, anomalies int64) {
+		draining = lm.IsDraining()
+		maintenance = lm.IsMaintenanceActive()
+		if lm.securityGuard != nil {
+			secBlocked, anomalies = lm.securityGuard.Stats()
+		}
+		return draining, maintenance, secBlocked, anomalies
+	})
+
+	lm.wireLiteHooks()
+	return lm
+}
+
+func (lm *ListenerManager) wireLiteHooks() {
+	if lm.proxy == nil || lm.proxy.Lite() == nil || lm.proxy.Lite().StrategyManager() == nil {
+		return
+	}
+	lm.proxy.Lite().StrategyManager().SetForwardHooks(lite.ForwardHooks{
+		Outbounds:         lm.outbounds,
+		IsBackendHealthy:  lm.healthChecker.IsHealthy,
+		Insights:          lm.insights,
+		GlobalMaintenance: lm.globalLiteMaintenance,
+		IsDraining:        lm.IsDraining,
+	})
+}
+
+func (lm *ListenerManager) globalLiteMaintenance() *liteconfig.MaintenanceConfig {
+	lm.mu.Lock()
+	m := lm.extraCfg.Maintenance
+	lm.mu.Unlock()
+	if m == nil || !m.Enabled {
+		return nil
+	}
+	return &liteconfig.MaintenanceConfig{
+		Enabled:           m.Enabled,
+		MOTD:              m.MOTD,
+		VersionName:       m.VersionName,
+		Favicon:           m.Favicon,
+		DisconnectMessage: m.DisconnectMessage,
+	}
+}
+
+// OutboundManager returns the managed outbound dialer registry.
+func (lm *ListenerManager) OutboundManager() *lite.OutboundManager {
+	return lm.outbounds
+}
+
+// HealthChecker returns the active backend health checker.
+func (lm *ListenerManager) HealthChecker() *HealthChecker {
+	return lm.healthChecker
+}
+
+// InsightsTracker returns the real-time connection insights tracker.
+func (lm *ListenerManager) InsightsTracker() *InsightsTracker {
+	return lm.insights
+}
+
+// SecurityGuard returns the Gate Extra security guard.
+func (lm *ListenerManager) SecurityGuard() *SecurityGuard {
+	return lm.securityGuard
+}
+
+// SecurityEvents returns the current security event summary and recent events.
+func (lm *ListenerManager) SecurityEvents() SecurityEventsResponse {
+	if lm.securityGuard == nil {
+		return SecurityEventsResponse{
+			Timestamp:      time.Now().UTC().Format(time.RFC3339),
+			ActiveTempBans: []ActiveTempBan{},
+			Events:         []SecurityEventEntry{},
+		}
+	}
+	return lm.securityGuard.Events()
+}
+
+// APIAuthConfig returns the current Extra API Bearer auth configuration.
+func (lm *ListenerManager) APIAuthConfig() config.APIAuthConfig {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	if lm.extraCfg.APIAuth == nil {
+		return config.APIAuthConfig{}
+	}
+	return *lm.extraCfg.APIAuth
+}
+
+// InsightsOverview returns real-time overview metrics for GET /extra/v1/insights/overview.
+func (lm *ListenerManager) InsightsOverview() InsightsOverviewResponse {
+	if lm.insights == nil {
+		return InsightsOverviewResponse{
+			Timestamp:         time.Now().UTC().Format(time.RFC3339),
+			DisconnectReasons: map[string]int64{},
+		}
+	}
+	return lm.insights.Overview()
+}
+
+// InsightsConnections returns active connection telemetry for GET /extra/v1/insights/connections.
+func (lm *ListenerManager) InsightsConnections() InsightsConnectionsResponse {
+	if lm.insights == nil {
+		return InsightsConnectionsResponse{
+			Timestamp:   time.Now().UTC().Format(time.RFC3339),
+			Connections: []ActiveConnectionInsight{},
+		}
+	}
+	return lm.insights.Connections()
+}
+
+// InsightsHistory returns ring-buffer history for GET /extra/v1/insights/history?range=...
+func (lm *ListenerManager) InsightsHistory(rangeStr string) InsightsHistoryResponse {
+	if lm.insights == nil {
+		return InsightsHistoryResponse{
+			Range:           rangeStr,
+			IntervalSeconds: 5,
+			Points:          []InsightsHistoryPoint{},
+		}
+	}
+	return lm.insights.History(rangeStr)
+}
+
+// BackendsHealth returns active health check results for GET /extra/v1/health/backends.
+func (lm *ListenerManager) BackendsHealth() ExtraBackendsHealthResponse {
+	if lm.healthChecker == nil {
+		return ExtraBackendsHealthResponse{
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+			Backends:  []ExtraBackendHealthItem{},
+		}
+	}
+	return lm.healthChecker.Snapshot()
+}
+
+// IsDraining reports whether connection draining is currently active.
+func (lm *ListenerManager) IsDraining() bool {
+	lm.drainMu.RLock()
+	defer lm.drainMu.RUnlock()
+	return lm.draining
+}
+
+// IsMaintenanceActive reports whether global maintenance mode is enabled.
+func (lm *ListenerManager) IsMaintenanceActive() bool {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	return lm.extraCfg.Maintenance != nil && lm.extraCfg.Maintenance.Enabled
+}
+
+// DrainingState returns the current connection draining state.
+func (lm *ListenerManager) DrainingState() DrainStateResponse {
+	lm.drainMu.RLock()
+	draining := lm.draining
+	started := lm.drainStart
+	timeoutSec := int(lm.drainTimeout.Seconds())
+	reason := lm.drainReason
+	lm.drainMu.RUnlock()
+
+	var startedStr *string
+	if started != nil {
+		s := started.UTC().Format(time.RFC3339)
+		startedStr = &s
+	}
+	return DrainStateResponse{
+		Draining:          draining,
+		StartedAt:         startedStr,
+		TimeoutSeconds:    timeoutSec,
+		ActiveConnections: lm.ActiveConnections(),
+		Reason:            reason,
+	}
+}
+
+// SetDraining enables or disables connection draining.
+// When draining is enabled, new connections are rejected while existing connections
+// continue until they disconnect naturally or the timeout elapses.
+func (lm *ListenerManager) SetDraining(req DrainUpdateRequest) DrainStateResponse {
+	lm.drainMu.Lock()
+	lm.draining = req.Draining
+	if req.TimeoutSeconds > 0 {
+		lm.drainTimeout = time.Duration(req.TimeoutSeconds) * time.Second
+	} else if lm.drainTimeout <= 0 {
+		lm.drainTimeout = 30 * time.Second
+	}
+	if req.Draining {
+		now := time.Now()
+		lm.drainStart = &now
+		lm.drainReason = strings.TrimSpace(req.Reason)
+	} else {
+		lm.drainStart = nil
+		lm.drainReason = ""
+	}
+	lm.drainMu.Unlock()
+	return lm.DrainingState()
 }
 
 // SetInitial stores the initial configured listeners prior to Start.
@@ -71,9 +298,78 @@ func (lm *ListenerManager) SetInitial(listeners []config.ListenerConfig) {
 	defer lm.mu.Unlock()
 	cloned, _ := config.CloneListeners(listeners)
 	lm.initial = cloned
+	lm.extraCfg.Listeners = cloned
 }
 
-// Start binds all initial enabled extra listeners and starts their accept loops.
+// SetInitialConfig stores the full initial ExtraConfig prior to Start.
+func (lm *ListenerManager) SetInitialConfig(cfg config.ExtraConfig) {
+	cloned, err := cfg.Clone()
+	if err != nil {
+		cloned = cfg
+	}
+	lm.mu.Lock()
+	lm.extraCfg = cloned
+	lm.initial = cloned.Listeners
+	lm.mu.Unlock()
+
+	lm.applyNonListenerSubsystems(cloned)
+}
+
+func (lm *ListenerManager) applyNonListenerSubsystems(cfg config.ExtraConfig) {
+	if lm.outbounds != nil {
+		specs := make([]lite.OutboundSpec, 0, len(cfg.Outbounds))
+		for _, ob := range cfg.Outbounds {
+			specs = append(specs, lite.OutboundSpec{
+				Name:          ob.Name,
+				Type:          string(ob.Type),
+				Address:       ob.Address,
+				Username:      ob.Username,
+				Password:      ob.Password,
+				BindAddress:   ob.BindAddress,
+				BindInterface: ob.BindInterface,
+				IPFamily:      string(ob.IPFamily),
+				DialTimeout:   time.Duration(ob.DialTimeout),
+				Priority:      ob.Priority,
+			})
+		}
+		lm.outbounds.Update(specs)
+	}
+	if lm.healthChecker != nil {
+		lm.healthChecker.UpdateConfig(cfg.HealthCheck, cfg.Listeners)
+	}
+	if lm.securityGuard != nil {
+		lm.securityGuard.UpdateConfig(cfg.Security)
+	}
+	lm.drainMu.Lock()
+	lm.drainTimeout = cfg.EffectiveDrainTimeout()
+	lm.drainMu.Unlock()
+}
+
+// ApplyExtraConfig atomically reconciles all extra.* sections (listeners, outbounds,
+// healthCheck, maintenance, drainTimeout, security, apiAuth). If listener reconciliation
+// fails (e.g. port bind conflict), no subsystem state is mutated.
+func (lm *ListenerManager) ApplyExtraConfig(cfg config.ExtraConfig) (config.ListenerReloadDiff, error) {
+	cloned, err := cfg.Clone()
+	if err != nil {
+		return config.ListenerReloadDiff{}, err
+	}
+
+	diff, err := lm.Reconcile(cloned.Listeners)
+	if err != nil {
+		return config.ListenerReloadDiff{}, err
+	}
+
+	lm.mu.Lock()
+	lm.extraCfg = cloned
+	lm.mu.Unlock()
+
+	lm.applyNonListenerSubsystems(cloned)
+	lm.wireLiteHooks()
+	return diff, nil
+}
+
+// Start binds all initial enabled extra listeners and starts their accept loops,
+// insights sampling, and active health checks.
 func (lm *ListenerManager) Start(ctx context.Context, primaryBind string) error {
 	lm.mu.Lock()
 	if lm.started {
@@ -89,7 +385,18 @@ func (lm *ListenerManager) Start(ctx context.Context, primaryBind string) error 
 	lm.ctx = ctx
 	lm.started = true
 	initial := lm.initial
+	extraCfg := lm.extraCfg
 	lm.mu.Unlock()
+
+	lm.wireLiteHooks()
+	lm.applyNonListenerSubsystems(extraCfg)
+
+	if lm.insights != nil {
+		lm.insights.Start(ctx)
+	}
+	if lm.healthChecker != nil {
+		lm.healthChecker.Start(ctx)
+	}
 
 	if len(initial) == 0 {
 		return nil
@@ -98,8 +405,15 @@ func (lm *ListenerManager) Start(ctx context.Context, primaryBind string) error 
 	return err
 }
 
-// Stop stops all dedicated extra listeners and waits for their accept loops to exit.
+// Stop stops all dedicated extra listeners, health checker, and insights tracker.
 func (lm *ListenerManager) Stop() {
+	if lm.healthChecker != nil {
+		lm.healthChecker.Stop()
+	}
+	if lm.insights != nil {
+		lm.insights.Stop()
+	}
+
 	lm.mu.Lock()
 	toStop := make([]*managedListener, 0, len(lm.listeners))
 	for addr, ml := range lm.listeners {
@@ -167,15 +481,16 @@ func (lm *ListenerManager) Reconcile(desiredListeners []config.ListenerConfig) (
 	if !lm.started {
 		cloned, _ := config.CloneListeners(desiredListeners)
 		lm.initial = cloned
+		lm.extraCfg.Listeners = cloned
 		return config.ListenerReloadDiff{}, nil
 	}
 
 	var (
-		toAdd      []string
-		toUpdate   []string
-		toRemove   []string
-		unchanged  []string
-		diff       = config.ListenerReloadDiff{
+		toAdd     []string
+		toUpdate  []string
+		toRemove  []string
+		unchanged []string
+		diff      = config.ListenerReloadDiff{
 			Started:    []string{},
 			Stopped:    []string{},
 			Updated:    []string{},
@@ -324,6 +639,18 @@ func (lm *ListenerManager) Reconcile(desiredListeners []config.ListenerConfig) (
 	return diff, nil
 }
 
+func tableWantsProxyProtocolReceive(table *listenerRouteTable) bool {
+	if table == nil {
+		return false
+	}
+	for i := range table.routes {
+		if table.routes[i].ShouldReceiveProxyProtocol() {
+			return true
+		}
+	}
+	return false
+}
+
 func (lm *ListenerManager) serveListener(ctx context.Context, ml *managedListener) {
 	defer close(ml.done)
 	defer func() { _ = ml.ln.Close() }()
@@ -357,16 +684,48 @@ func (lm *ListenerManager) serveListener(ctx context.Context, ml *managedListene
 			return
 		}
 
-		if lm.proxy.config().ProxyProtocol {
+		if lm.IsDraining() {
+			_ = conn.Close()
+			if lm.insights != nil {
+				lm.insights.RecordDisconnectReason("draining_rejected")
+			}
+			continue
+		}
+
+		// Security guard enforcement (CIDR allow/deny, max conns per IP, rate limit, temp-ban)
+		var releaseSec func()
+		if lm.securityGuard != nil {
+			remoteAddr := ""
+			if conn.RemoteAddr() != nil {
+				remoteAddr = conn.RemoteAddr().String()
+			}
+			rel, secErr := lm.securityGuard.AcquireConnection(remoteAddr, ml.addr)
+			if secErr != nil {
+				_ = conn.Close()
+				if lm.insights != nil {
+					lm.insights.RecordDisconnectReason("security_blocked")
+				}
+				continue
+			}
+			releaseSec = rel
+			if hsTimeout := lm.securityGuard.HandshakeTimeout(); hsTimeout > 0 {
+				_ = conn.SetReadDeadline(time.Now().Add(hsTimeout))
+			}
+		}
+
+		if lm.proxy.config().ProxyProtocol || tableWantsProxyProtocolReceive(ml.table.Load()) {
 			wire := connectiontelemetry.Wrap(conn)
 			conn = telemetryWireConn{Conn: lm.proxy.proxyProtocol.Load().wrapConn(wire), wire: wire}
 		}
 
 		ml.activeConns.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, release func()) {
 			defer ml.activeConns.Add(-1)
+			if release != nil {
+				defer release()
+			}
 			lm.proxy.handleConnWithListener(context.Background(), c, ml)
-		}(conn)
+		}(conn, releaseSec)
 	}
 }
 

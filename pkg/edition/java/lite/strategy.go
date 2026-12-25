@@ -20,7 +20,8 @@ import (
 // This eliminates global state and allows multiple Gate instances in the same process.
 type StrategyManager struct {
 	// Shared random source for all random operations
-	rng *rand.Rand
+	rngMu sync.Mutex
+	rng   *rand.Rand
 
 	// Round-robin state per route host
 	roundRobinIndexes *sync.Map // map[string]int
@@ -34,6 +35,50 @@ type StrategyManager struct {
 
 	// Latency cache for lowest-latency strategy
 	latencyCache *ttlcache.Cache[string, time.Duration]
+
+	// Optional Gate Extra runtime hooks (outbounds, health checker, insights, global maintenance).
+	hooksMu sync.RWMutex
+	hooks   ForwardHooks
+}
+
+// ForwardHooks connects Gate Extra runtime subsystems (outbounds, active health checker,
+// live insights tracker, and global maintenance mode) into Lite forwarding.
+type ForwardHooks struct {
+	Outbounds         *OutboundManager
+	IsBackendHealthy  func(backend string) bool
+	Insights          ConnectionInsightsRecorder
+	GlobalMaintenance func() *config.MaintenanceConfig
+	IsDraining        func() bool
+}
+
+// SetForwardHooks updates the Gate Extra hooks attached to this StrategyManager.
+func (sm *StrategyManager) SetForwardHooks(hooks ForwardHooks) {
+	if sm == nil {
+		return
+	}
+	sm.hooksMu.Lock()
+	sm.hooks = hooks
+	sm.hooksMu.Unlock()
+}
+
+// ForwardHooks returns a snapshot of the attached Gate Extra hooks.
+func (sm *StrategyManager) ForwardHooks() ForwardHooks {
+	if sm == nil {
+		return ForwardHooks{}
+	}
+	sm.hooksMu.RLock()
+	h := sm.hooks
+	sm.hooksMu.RUnlock()
+	return h
+}
+
+// IsBackendHealthy reports whether backend is healthy according to the active health checker.
+func (sm *StrategyManager) IsBackendHealthy(backend string) bool {
+	h := sm.ForwardHooks()
+	if h.IsBackendHealthy == nil {
+		return true
+	}
+	return h.IsBackendHealthy(backend)
 }
 
 // NewStrategyManager creates a new strategy manager for a Gate instance.
@@ -64,6 +109,8 @@ func (sm *StrategyManager) GetNextBackend(log logr.Logger, route *config.Route, 
 		return sm.leastConnectionsNextBackend(log, backends)
 	case config.StrategyLowestLatency:
 		return sm.lowestLatencyNextBackend(log, backends)
+	case config.StrategyWeighted:
+		return sm.weightedNextBackend(log, route, backends)
 	case "":
 		// Default to sequential strategy when no strategy is defined
 		return sm.sequentialNextBackend(log, backends)
@@ -168,10 +215,62 @@ func (sm *StrategyManager) randomNextBackend(log logr.Logger, backends []string)
 	}
 
 	// Simple random selection - let tryBackends handle health checking via actual dials
+	sm.rngMu.Lock()
 	randIndex := sm.rng.Intn(len(backends))
+	sm.rngMu.Unlock()
 	backend := backends[randIndex]
 
 	return backend, log, true
+}
+
+func (sm *StrategyManager) weightedNextBackend(log logr.Logger, route *config.Route, backends []string) (string, logr.Logger, bool) {
+	if len(backends) == 0 {
+		return "", log, false
+	}
+	if len(backends) == 1 || route == nil || len(route.Weights) == 0 {
+		return backends[0], log, true
+	}
+
+	// Map each configured backend to its weight so retries after removing a failed
+	// backend still preserve the remaining backends' relative weights.
+	weightFor := func(addr string, fallbackIdx int) int {
+		for idx, orig := range route.Backend {
+			if strings.EqualFold(strings.TrimSpace(orig), strings.TrimSpace(addr)) {
+				if idx < len(route.Weights) && route.Weights[idx] > 0 {
+					return route.Weights[idx]
+				}
+				return 1
+			}
+		}
+		if fallbackIdx < len(route.Weights) && route.Weights[fallbackIdx] > 0 {
+			return route.Weights[fallbackIdx]
+		}
+		return 1
+	}
+
+	totalWeight := 0
+	weights := make([]int, len(backends))
+	for i, b := range backends {
+		w := weightFor(b, i)
+		weights[i] = w
+		totalWeight += w
+	}
+	if totalWeight <= 0 {
+		return backends[0], log, true
+	}
+
+	sm.rngMu.Lock()
+	pick := sm.rng.Intn(totalWeight)
+	sm.rngMu.Unlock()
+
+	acc := 0
+	for i, w := range weights {
+		acc += w
+		if pick < acc {
+			return backends[i], log, true
+		}
+	}
+	return backends[len(backends)-1], log, true
 }
 
 func (sm *StrategyManager) roundRobinNextBackend(log logr.Logger, routeHost string, backends []string) (string, logr.Logger, bool) {

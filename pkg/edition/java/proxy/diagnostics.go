@@ -91,6 +91,27 @@ type TrafficDiagnostic struct {
 	TotalEgressBytes  int64 `json:"totalEgressBytes"`
 }
 
+// DiagnosticFact is a single objective, directly measured datum.
+type DiagnosticFact struct {
+	ID         string `json:"id"`
+	Category   string `json:"category"` // dns | proxy | target | tcp | slp | traffic
+	Metric     string `json:"metric"`
+	Value      any    `json:"value"`
+	Unit       string `json:"unit,omitempty"`
+	MeasuredAt string `json:"measuredAt"`
+	Source     string `json:"source"` // always "measured"
+}
+
+// DiagnosticConclusion is an inferred diagnostic finding explicitly tied to measured facts.
+type DiagnosticConclusion struct {
+	ID             string   `json:"id"`
+	Severity       string   `json:"severity"`   // info | warn | error
+	Confidence     string   `json:"confidence"` // high | medium | low
+	Summary        string   `json:"summary"`
+	BasisFactIDs   []string `json:"basisFactIds"`
+	Recommendation string   `json:"recommendation,omitempty"`
+}
+
 // DiagnosticReport is the complete response returned by POST /extra/v1/diagnostics.
 type DiagnosticReport struct {
 	Source          string                  `json:"source"`
@@ -104,6 +125,8 @@ type DiagnosticReport struct {
 	Traffic         TrafficDiagnostic       `json:"traffic"`
 	Verdict         string                  `json:"verdict"` // healthy | degraded | congested | unreachable
 	Recommendations []string                `json:"recommendations"`
+	Facts           []DiagnosticFact        `json:"facts,omitempty"`
+	Conclusions     []DiagnosticConclusion  `json:"conclusions,omitempty"`
 }
 
 // RunNetworkDiagnostics executes a real multi-sample DNS, SRV, TCP, and Minecraft SLP
@@ -302,22 +325,27 @@ func (lm *ListenerManager) RunNetworkDiagnostics(ctx context.Context, req Diagno
 		}
 	}
 
-	// Compute overall verdict & actionable recommendations
+	// Compute overall verdict, actionable recommendations, and structured facts vs conclusions
+	checkedAt := time.Now().UTC().Format(time.RFC3339)
 	verdict, recs := evaluateDiagnostics(&dnsDiag, &proxySeg, &targetSeg, tcpKernel, req.HypixelOptimization)
 	inBytes, outBytes := lite.TrafficCounters()
+	traffic := TrafficDiagnostic{TotalIngressBytes: inBytes, TotalEgressBytes: outBytes}
+	facts, conclusions := buildDoctorAnalysis(checkedAt, &dnsDiag, &proxySeg, &targetSeg, tcpKernel, traffic, req.HypixelOptimization)
 
 	return DiagnosticReport{
 		Source:          "gate_extra",
 		OS:              runtime.GOOS + "/" + runtime.GOARCH,
-		CheckedAt:       time.Now().UTC().Format(time.RFC3339),
+		CheckedAt:       checkedAt,
 		DurationMs:      time.Since(startTotal).Milliseconds(),
 		DNS:             dnsDiag,
 		ProxySegment:    proxySeg,
 		TargetSegment:   targetSeg,
 		TCPInfo:         *tcpKernel,
-		Traffic:         TrafficDiagnostic{TotalIngressBytes: inBytes, TotalEgressBytes: outBytes},
+		Traffic:         traffic,
 		Verdict:         verdict,
 		Recommendations: recs,
+		Facts:           facts,
+		Conclusions:     conclusions,
 	}
 }
 
@@ -584,4 +612,255 @@ func ternaryStr(cond bool, a, b string) string {
 		return a
 	}
 	return b
+}
+
+// buildDoctorAnalysis separates directly measured facts from inferred conclusions.
+// Invariant: throughput counters alone NEVER produce a bandwidth-throttling conclusion;
+// bandwidth/queue/congestion conclusions require corroborating RTT/jitter/retrans/queue facts.
+func buildDoctorAnalysis(
+	measuredAt string,
+	dns *DNSDiagnostic,
+	proxySeg *ProxySegmentDiagnostic,
+	target *TargetSegmentDiagnostic,
+	tcp *TCPKernelInfo,
+	traffic TrafficDiagnostic,
+	hypixelOpt bool,
+) ([]DiagnosticFact, []DiagnosticConclusion) {
+	facts := make([]DiagnosticFact, 0, 16)
+	addFact := func(id, category, metric string, val any, unit string) {
+		facts = append(facts, DiagnosticFact{
+			ID:         id,
+			Category:   category,
+			Metric:     metric,
+			Value:      val,
+			Unit:       unit,
+			MeasuredAt: measuredAt,
+			Source:     "measured",
+		})
+	}
+
+	// DNS facts
+	if dns.LookupMs != nil {
+		addFact("dns.lookup_ms", "dns", "dns_lookup_latency", *dns.LookupMs, "ms")
+	}
+	addFact("dns.resolved_count", "dns", "dns_resolved_ip_count", len(dns.ResolvedIPs), "count")
+	if dns.Error != "" {
+		addFact("dns.error", "dns", "dns_error", dns.Error, "")
+	}
+	if dns.SRVRecord != "" {
+		addFact("dns.srv_record", "dns", "minecraft_srv_record", dns.SRVRecord, "")
+	}
+
+	// Proxy segment (client -> proxy) facts
+	addFact("proxy.status", "proxy", "listener_status", proxySeg.Status, "")
+	addFact("proxy.active_conns", "proxy", "listener_active_connections", proxySeg.ActiveConnections, "count")
+	if proxySeg.RttMs != nil {
+		addFact("proxy.rtt_ms", "proxy", "listener_local_rtt", *proxySeg.RttMs, "ms")
+	}
+
+	// Target segment (proxy -> backend) facts
+	addFact("target.loss_pct", "target", "tcp_probe_loss", target.LossPercent, "%")
+	addFact("target.succeeded", "target", "tcp_probe_succeeded", target.Succeeded, "count")
+	if target.TCPAvgMs != nil {
+		addFact("target.tcp_avg_ms", "target", "backend_tcp_rtt_avg", *target.TCPAvgMs, "ms")
+	}
+	if target.JitterMs != nil {
+		addFact("target.jitter_ms", "target", "backend_tcp_jitter", *target.JitterMs, "ms")
+	}
+	if target.SLPAvgMs != nil {
+		addFact("slp.avg_ms", "slp", "minecraft_slp_latency", *target.SLPAvgMs, "ms")
+	} else {
+		addFact("slp.responded", "slp", "minecraft_slp_responded", false, "")
+	}
+
+	// Kernel TCP_INFO facts
+	addFact("tcp.kernel_supported", "tcp", "kernel_tcp_info_supported", tcp.Supported, "")
+	if tcp.Supported {
+		if tcp.KernelRttMs != nil {
+			addFact("tcp.kernel_rtt_ms", "tcp", "kernel_tcp_rtt", *tcp.KernelRttMs, "ms")
+		}
+		if tcp.RetransmitRatePct != nil {
+			addFact("tcp.retrans_rate_pct", "tcp", "kernel_retransmit_rate", *tcp.RetransmitRatePct, "%")
+		}
+		if tcp.SendQueueBytes != nil {
+			addFact("tcp.send_queue_bytes", "tcp", "kernel_send_queue_bytes", *tcp.SendQueueBytes, "bytes")
+		}
+		if tcp.SndCwnd != nil {
+			addFact("tcp.snd_cwnd", "tcp", "kernel_snd_cwnd", *tcp.SndCwnd, "packets")
+		}
+	}
+
+	// Traffic facts (informational measured counters only)
+	addFact("traffic.ingress_bytes", "traffic", "total_ingress_bytes", traffic.TotalIngressBytes, "bytes")
+	addFact("traffic.egress_bytes", "traffic", "total_egress_bytes", traffic.TotalEgressBytes, "bytes")
+
+	conclusions := make([]DiagnosticConclusion, 0, 8)
+	addConclusion := func(id, severity, confidence, summary string, basis []string, rec string) {
+		conclusions = append(conclusions, DiagnosticConclusion{
+			ID:             id,
+			Severity:       severity,
+			Confidence:     confidence,
+			Summary:        summary,
+			BasisFactIDs:   basis,
+			Recommendation: rec,
+		})
+	}
+
+	// 1. DNS anomaly
+	if dns.Error != "" {
+		addConclusion(
+			"dns_resolution_failed",
+			"error",
+			"high",
+			fmt.Sprintf("DNS resolution failed for %s: %s", dns.Host, dns.Error),
+			[]string{"dns.error", "dns.resolved_count"},
+			"Verify the backend domain name, upstream DNS resolver reachability, or use an IP address.",
+		)
+	} else if dns.LookupMs != nil && *dns.LookupMs > 80 {
+		addConclusion(
+			"dns_slow_lookup",
+			"warn",
+			"high",
+			fmt.Sprintf("DNS lookup latency is elevated (%.1f ms).", *dns.LookupMs),
+			[]string{"dns.lookup_ms"},
+			"Enable DNS caching (dnsTTL) or configure a faster local DNS resolver.",
+		)
+	}
+
+	// 2. Client -> Proxy segment issue
+	if proxySeg.Status == "unreachable" || proxySeg.Status == "stopped" {
+		addConclusion(
+			"proxy_listener_unavailable",
+			"error",
+			"high",
+			fmt.Sprintf("Client-to-proxy listener %s is %s.", proxySeg.ListenAddr, proxySeg.Status),
+			[]string{"proxy.status"},
+			"Verify the listener is enabled and not blocked by local port conflicts or firewall rules.",
+		)
+	} else if proxySeg.RttMs != nil && *proxySeg.RttMs > 20 {
+		addConclusion(
+			"proxy_segment_slow_accept",
+			"warn",
+			"medium",
+			fmt.Sprintf("Local proxy accept latency is elevated (%.1f ms); host CPU or socket backlog may be under pressure.", *proxySeg.RttMs),
+			[]string{"proxy.rtt_ms", "proxy.active_conns"},
+			"Check proxy host CPU saturation and OS file-descriptor / somaxconn limits.",
+		)
+	}
+
+	// 3. Proxy -> Backend unreachable / timeout
+	if target.Succeeded == 0 {
+		basis := []string{"target.succeeded", "target.loss_pct"}
+		if strings.Contains(strings.ToLower(target.Error), "timeout") || strings.Contains(strings.ToLower(target.Error), "deadline") {
+			addConclusion(
+				"backend_timeout",
+				"error",
+				"high",
+				"All TCP dial probes to the backend timed out.",
+				basis,
+				"Check firewall rules, routing/outbound reachability, and backend availability.",
+			)
+		} else {
+			addConclusion(
+				"backend_unreachable",
+				"error",
+				"high",
+				"Backend is unreachable from Gate Extra.",
+				basis,
+				"Verify target host/port, backend process state, and outbound proxy connectivity.",
+			)
+		}
+		return facts, conclusions
+	}
+
+	// 4. Retransmit anomaly (Linux TCP_INFO)
+	retransHigh := tcp.Supported && tcp.RetransmitRatePct != nil && *tcp.RetransmitRatePct > 1.0
+	if retransHigh {
+		addConclusion(
+			"tcp_retransmit_anomaly",
+			"warn",
+			"high",
+			fmt.Sprintf("Elevated TCP retransmission rate (%.2f%%) measured on the proxy-to-backend socket.", *tcp.RetransmitRatePct),
+			[]string{"tcp.kernel_supported", "tcp.retrans_rate_pct"},
+			"Indicates packet loss or route instability between Gate Extra and the backend; benchmark alternate outbounds.",
+		)
+	}
+
+	// 5. Send-queue backlog (Linux TIOCOUTQ / unacked)
+	sendQueueHigh := tcp.Supported && tcp.SendQueueBytes != nil && *tcp.SendQueueBytes > 65536
+	if sendQueueHigh {
+		basis := []string{"tcp.kernel_supported", "tcp.send_queue_bytes"}
+		if tcp.SndCwnd != nil {
+			basis = append(basis, "tcp.snd_cwnd")
+		}
+		addConclusion(
+			"tcp_send_queue_backlog",
+			"warn",
+			"high",
+			fmt.Sprintf("Kernel TCP send queue backlog detected (%d bytes queued).", *tcp.SendQueueBytes),
+			basis,
+			"Backend receive pace or uplink bandwidth is constraining socket drain; inspect backend tick rate and uplink utilization.",
+		)
+	}
+
+	// 6. Proxy -> Backend congestion / bandwidth bottleneck (requires corroborated latency/loss/retrans/queue evidence)
+	highRTT := target.TCPAvgMs != nil && *target.TCPAvgMs > 150
+	highJitter := target.JitterMs != nil && *target.JitterMs > 35
+	if target.LossPercent > 0 || (highRTT && highJitter) || (retransHigh && (highRTT || sendQueueHigh)) {
+		basis := []string{"target.loss_pct"}
+		if target.TCPAvgMs != nil {
+			basis = append(basis, "target.tcp_avg_ms")
+		}
+		if target.JitterMs != nil {
+			basis = append(basis, "target.jitter_ms")
+		}
+		if retransHigh {
+			basis = append(basis, "tcp.retrans_rate_pct")
+		}
+		if sendQueueHigh {
+			basis = append(basis, "tcp.send_queue_bytes")
+		}
+		addConclusion(
+			"backend_link_congestion",
+			"warn",
+			"medium",
+			"Measured probe loss, latency jitter, or TCP queue/retransmit signals indicate proxy-to-backend link congestion.",
+			basis,
+			"Use Route Benchmark to compare alternate outbounds or closer relay regions.",
+		)
+	}
+
+	// 7. Minecraft SLP failure despite TCP success
+	if target.SLPAvgMs == nil {
+		addConclusion(
+			"minecraft_slp_failed",
+			"warn",
+			"high",
+			"TCP connection succeeded but Minecraft Server List Ping did not return a valid status packet.",
+			[]string{"target.succeeded", "slp.responded"},
+			"Confirm the target port serves Minecraft Java Edition and that PROXY Protocol settings match the backend.",
+		)
+	}
+
+	// 8. Healthy baseline conclusion if no warnings/errors were emitted
+	if len(conclusions) == 0 {
+		basis := []string{"proxy.status", "target.succeeded", "target.loss_pct"}
+		if target.TCPAvgMs != nil {
+			basis = append(basis, "target.tcp_avg_ms")
+		}
+		if target.SLPAvgMs != nil {
+			basis = append(basis, "slp.avg_ms")
+		}
+		addConclusion(
+			"path_healthy",
+			"info",
+			"high",
+			"Proxy listener and proxy-to-backend Minecraft path are healthy with no measured anomalies.",
+			basis,
+			"",
+		)
+	}
+
+	_ = hypixelOpt
+	return facts, conclusions
 }

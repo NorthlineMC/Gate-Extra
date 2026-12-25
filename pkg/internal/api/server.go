@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
 
+	"go.minekube.com/gate/pkg/edition/java/config"
 	"go.minekube.com/gate/pkg/internal/api/gen/minekube/gate/v1/gatev1connect"
 )
 
@@ -38,16 +39,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.Handle(gatev1connect.NewGateServiceHandler(s.h, connect.WithInterceptors(otelInterceptor)))
-	if extraHTTP, ok := s.h.(interface {
-		ServeExtraListenersHTTP(http.ResponseWriter, *http.Request)
-	}); ok {
-		mux.HandleFunc("/extra/v1/listeners", extraHTTP.ServeExtraListenersHTTP)
-	}
-	if diagHTTP, ok := s.h.(interface {
-		ServeExtraDiagnosticsHTTP(http.ResponseWriter, *http.Request)
-	}); ok {
-		mux.HandleFunc("/extra/v1/diagnostics", diagHTTP.ServeExtraDiagnosticsHTTP)
-	}
+	registerExtraHTTPHandlers(mux, s.h)
 
 	hs := newHTTPServer(s.cfg.Bind, mux, ctx)
 
@@ -79,7 +71,7 @@ func newHTTPServer(bind string, handler http.Handler, baseCtx context.Context) *
 		Protocols:         protocols,
 		ReadTimeout:       time.Second * 5,
 		ReadHeaderTimeout: time.Second * 5,
-		WriteTimeout:      time.Second * 10,
+		WriteTimeout:      time.Second * 30,
 		IdleTimeout:       time.Second * 30,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
@@ -90,4 +82,68 @@ func ignoreClosed(err error) error {
 		return nil
 	}
 	return err
+}
+
+func registerExtraHTTPHandlers(mux *http.ServeMux, h gatev1connect.GateServiceHandler) {
+	var authProvider ExtraAuthConfigProvider
+	if ap, ok := h.(interface {
+		ExtraAuthConfig() config.APIAuthConfig
+	}); ok {
+		authProvider = ap.ExtraAuthConfig
+	}
+	var failureRecorder ExtraAuthFailureRecorder
+	if fr, ok := h.(interface {
+		RecordExtraAuthFailure(remoteAddr, detail string)
+	}); ok {
+		failureRecorder = fr.RecordExtraAuthFailure
+	}
+	wrap := func(fn http.HandlerFunc) http.HandlerFunc {
+		return WrapExtraAuth(authProvider, failureRecorder, fn)
+	}
+
+	if extraHTTP, ok := h.(interface {
+		ServeExtraListenersHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/listeners", wrap(extraHTTP.ServeExtraListenersHTTP))
+	}
+	if diagHTTP, ok := h.(interface {
+		ServeExtraDiagnosticsHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/diagnostics", wrap(diagHTTP.ServeExtraDiagnosticsHTTP))
+	}
+	if overviewHTTP, ok := h.(interface {
+		ServeExtraInsightsOverviewHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/insights/overview", wrap(overviewHTTP.ServeExtraInsightsOverviewHTTP))
+	}
+	if connsHTTP, ok := h.(interface {
+		ServeExtraInsightsConnectionsHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/insights/connections", wrap(connsHTTP.ServeExtraInsightsConnectionsHTTP))
+	}
+	if histHTTP, ok := h.(interface {
+		ServeExtraInsightsHistoryHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/insights/history", wrap(histHTTP.ServeExtraInsightsHistoryHTTP))
+	}
+	if benchHTTP, ok := h.(interface {
+		ServeExtraRoutingBenchmarkHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/routing/benchmark", wrap(benchHTTP.ServeExtraRoutingBenchmarkHTTP))
+	}
+	if healthHTTP, ok := h.(interface {
+		ServeExtraHealthBackendsHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/health/backends", wrap(healthHTTP.ServeExtraHealthBackendsHTTP))
+	}
+	if drainHTTP, ok := h.(interface {
+		ServeExtraDrainingHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/draining", wrap(drainHTTP.ServeExtraDrainingHTTP))
+	}
+	if secHTTP, ok := h.(interface {
+		ServeExtraSecurityEventsHTTP(http.ResponseWriter, *http.Request)
+	}); ok {
+		mux.HandleFunc("/extra/v1/security/events", wrap(secHTTP.ServeExtraSecurityEventsHTTP))
+	}
 }

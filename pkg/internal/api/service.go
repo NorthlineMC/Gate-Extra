@@ -336,6 +336,151 @@ func (s *Service) ServeExtraDiagnosticsHTTP(w http.ResponseWriter, r *http.Reque
 	_ = json.NewEncoder(w).Encode(report)
 }
 
+// ExtraAuthConfig returns the live APIAuthConfig for /extra/v1/* endpoints.
+func (s *Service) ExtraAuthConfig() jconfig.APIAuthConfig {
+	if s.p != nil && s.p.ListenerManager() != nil {
+		return s.p.ListenerManager().APIAuthConfig()
+	}
+	return jconfig.APIAuthConfig{}
+}
+
+// RecordExtraAuthFailure records a failed Bearer authentication attempt in SecurityGuard.
+func (s *Service) RecordExtraAuthFailure(remoteAddr, detail string) {
+	if s.p != nil && s.p.ListenerManager() != nil {
+		if sg := s.p.ListenerManager().SecurityGuard(); sg != nil {
+			sg.RecordAPIAuthFailure(remoteAddr, detail)
+		}
+	}
+}
+
+// ServeExtraInsightsOverviewHTTP handles GET /extra/v1/insights/overview.
+func (s *Service) ServeExtraInsightsOverviewHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	resp := s.p.ListenerManager().InsightsOverview()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// ServeExtraInsightsConnectionsHTTP handles GET /extra/v1/insights/connections.
+func (s *Service) ServeExtraInsightsConnectionsHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	resp := s.p.ListenerManager().InsightsConnections()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// ServeExtraInsightsHistoryHTTP handles GET /extra/v1/insights/history?range=1m|5m|15m|1h|6h|24h.
+func (s *Service) ServeExtraInsightsHistoryHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	rangeStr := r.URL.Query().Get("range")
+	if rangeStr == "" {
+		rangeStr = "15m"
+	}
+	resp := s.p.ListenerManager().InsightsHistory(rangeStr)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// ServeExtraRoutingBenchmarkHTTP handles POST /extra/v1/routing/benchmark.
+func (s *Service) ServeExtraRoutingBenchmarkHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var req proxy.RouteBenchmarkRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil {
+		http.Error(w, "invalid route benchmark request JSON", http.StatusBadRequest)
+		return
+	}
+	if req.Target == "" {
+		http.Error(w, "target is required", http.StatusBadRequest)
+		return
+	}
+	resp := s.p.ListenerManager().RunRouteBenchmark(r.Context(), req)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// ServeExtraHealthBackendsHTTP handles GET /extra/v1/health/backends.
+func (s *Service) ServeExtraHealthBackendsHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	resp := s.p.ListenerManager().BackendsHealth()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// ServeExtraDrainingHTTP handles GET and POST /extra/v1/draining.
+func (s *Service) ServeExtraDrainingHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		resp := s.p.ListenerManager().DrainingState()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	case http.MethodPost:
+		var req proxy.DrainUpdateRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+			http.Error(w, "invalid draining request JSON", http.StatusBadRequest)
+			return
+		}
+		resp := s.p.ListenerManager().SetDraining(req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// ServeExtraSecurityEventsHTTP handles GET /extra/v1/security/events.
+func (s *Service) ServeExtraSecurityEventsHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.p == nil || s.p.ListenerManager() == nil {
+		http.Error(w, "listener manager unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	resp := s.p.ListenerManager().SecurityEvents()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
 func (s *Service) ApplyConfig(ctx context.Context, c *connect.Request[pb.ApplyConfigRequest]) (*connect.Response[pb.ApplyConfigResponse], error) {
 	if s.configHandler == nil {
 		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("config handler not configured"))

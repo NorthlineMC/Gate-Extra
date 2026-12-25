@@ -101,7 +101,11 @@ func New(options Options) (gate *Gate, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("error creating new %s proxy: %w", edition.Java, err)
 	}
-	gate.javaProxy.SetInitialExtraListeners(c.Extra.Listeners)
+	if lm := gate.javaProxy.ListenerManager(); lm != nil {
+		lm.SetInitialConfig(c.Extra)
+	} else {
+		gate.javaProxy.SetInitialExtraListeners(c.Extra.Listeners)
+	}
 	if err = gate.proc.Add(process.RunnableFunc(func(ctx context.Context) error {
 		ctx = logr.NewContext(ctx, logr.FromContextOrDiscard(ctx).WithName("java"))
 		return gate.javaProxy.Start(ctx)
@@ -230,6 +234,15 @@ func (g *Gate) applyLiveConfigLocked(candidate *config.Config) LiveConfigResult 
 	if _, errs := candidate.Validate(); len(errs) != 0 {
 		return LiveConfigResult{Code: "invalid"}
 	}
+	if candidate.Extra.HasAnyConfig() {
+		if _, extraErrs := candidate.Extra.Validate(
+			candidate.Config.Bind,
+			candidate.API.Config.Bind, candidate.API.Enabled,
+			candidate.HealthService.Bind, candidate.HealthService.Enabled,
+		); len(extraErrs) != 0 {
+			return LiveConfigResult{Code: "invalid"}
+		}
+	}
 	liteChanged, extraChanged, ok := onlyLiveSafeFieldsChanged(current, candidate)
 	if !ok {
 		return LiveConfigResult{Code: "unsupported"}
@@ -241,9 +254,9 @@ func (g *Gate) applyLiveConfigLocked(candidate *config.Config) LiveConfigResult 
 	published.Extra = current.Extra
 
 	var (
-		clonedRoutes    []jconfiglite.Route
-		clonedListeners []jconfig.ListenerConfig
-		err             error
+		clonedRoutes []jconfiglite.Route
+		clonedExtra  jconfig.ExtraConfig
+		err          error
 	)
 	if liteChanged {
 		clonedRoutes, err = cloneLiveLiteRoutes(candidate.Config.Lite.Routes)
@@ -253,26 +266,38 @@ func (g *Gate) applyLiveConfigLocked(candidate *config.Config) LiveConfigResult 
 		published.Config.Lite.Routes = clonedRoutes
 	}
 	if extraChanged {
-		clonedListeners, err = jconfig.CloneListeners(candidate.Extra.Listeners)
+		clonedExtra, err = candidate.Extra.Clone()
 		if err != nil {
 			return LiveConfigResult{Code: "prepare_failed"}
 		}
-		published.Extra.Listeners = clonedListeners
+		published.Extra = clonedExtra
 	}
 
 	var listenerDiff *jconfig.ListenerReloadDiff
 	if extraChanged {
-		diff, err := g.javaProxy.ApplyExtraListeners(clonedListeners)
-		if err != nil {
-			return LiveConfigResult{Code: "bind_failed", Detail: err.Error()}
+		if lm := g.javaProxy.ListenerManager(); lm != nil {
+			diff, err := lm.ApplyExtraConfig(clonedExtra)
+			if err != nil {
+				return LiveConfigResult{Code: "bind_failed", Detail: err.Error()}
+			}
+			listenerDiff = &diff
+		} else {
+			diff, err := g.javaProxy.ApplyExtraListeners(clonedExtra.Listeners)
+			if err != nil {
+				return LiveConfigResult{Code: "bind_failed", Detail: err.Error()}
+			}
+			listenerDiff = &diff
 		}
-		listenerDiff = &diff
 	}
 	if liteChanged {
 		if err := g.javaProxy.ApplyLiveConfig(&published.Config); err != nil {
 			if extraChanged {
-				// Roll back extra listeners to previous snapshot if Lite apply failed.
-				_, _ = g.javaProxy.ApplyExtraListeners(current.Extra.Listeners)
+				// Atomic rollback of all extra.* sections to previous snapshot if Lite apply failed.
+				if lm := g.javaProxy.ListenerManager(); lm != nil {
+					_, _ = lm.ApplyExtraConfig(current.Extra)
+				} else {
+					_, _ = g.javaProxy.ApplyExtraListeners(current.Extra.Listeners)
+				}
 			}
 			return LiveConfigResult{Code: "prepare_failed"}
 		}
@@ -310,10 +335,11 @@ func onlyLiveSafeFieldsChanged(current, candidate *config.Config) (liteChanged b
 		return false, false, false
 	}
 
-	// Compare Extra.Listeners independently (treat nil and empty slice as equal).
-	if len(current.Extra.Listeners) > 0 || len(candidate.Extra.Listeners) > 0 {
-		curExtraJSON, err1 := json.Marshal(current.Extra.Listeners)
-		candExtraJSON, err2 := json.Marshal(candidate.Extra.Listeners)
+	// Compare entire Extra section independently (listeners, outbounds, healthCheck,
+	// maintenance, drainTimeout, security, apiAuth are all live hot-reloadable).
+	if current.Extra.HasAnyConfig() || candidate.Extra.HasAnyConfig() {
+		curExtraJSON, err1 := json.Marshal(current.Extra)
+		candExtraJSON, err2 := json.Marshal(candidate.Extra)
 		if err1 != nil || err2 != nil {
 			return false, false, false
 		}
@@ -336,8 +362,8 @@ func onlyLiveSafeFieldsChanged(current, candidate *config.Config) (liteChanged b
 
 	currentStripped := *current
 	candidateStripped := *candidate
-	currentStripped.Extra.Listeners = nil
-	candidateStripped.Extra.Listeners = nil
+	currentStripped.Extra = jconfig.ExtraConfig{}
+	candidateStripped.Extra = jconfig.ExtraConfig{}
 	currentJava := current.Config
 	candidateJava := candidate.Config
 	if (current.Config.Lite.Enabled && candidate.Config.Lite.Enabled) ||
