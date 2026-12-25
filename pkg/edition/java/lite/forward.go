@@ -302,7 +302,7 @@ func pipeWithHandle(log logr.Logger, src, dst net.Conn, handle TrackedConnection
 	go copyOne("backend -> client", src, dst, &totalEgressBytes, false)
 
 	first := <-results
-	reason := "normal_eof"
+	var reason string
 	if first.err != nil {
 		if first.direction == "client -> backend" {
 			reason = "client_io_error"
